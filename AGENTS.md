@@ -151,8 +151,9 @@ publish job `needs`. The points below are deliberate:
 - **Fresh code scanning results.** CodeQL runs on the same push as the release,
   so `gate` waits (`code-scanning-wait-minutes`, default 20, cap 45) until the
   published commit is analysed by every tool and category that analysed the
-  baseline: the newest commit whose analyses all predate the published
-  commit's first one, so a newer commit's partial run cannot stand in for it.
+  baseline: its nearest ancestor with any analysis. Ancestry, not scan
+  timing, picks it, because scans of neighbouring commits finish in any
+  order; with no analysed ancestor every category seen is required.
   It pages through the ref's analyses as far as needed (up to 1,000); the API
   ignores its `sha` filter. An analysis that reports an error never counts:
   the gate fails at once. Tags are never analysed, so tag- and
@@ -160,9 +161,10 @@ publish job `needs`. The points below are deliberate:
 - **Alerts must describe the published commit.** Alerts listed by ref reflect
   the newest analysis of each category. If that is no longer the published
   commit when the alerts are read (a later push, or racing analyses of two
-  quick pushes), the gate fails closed: re-run the release from the latest
-  commit, or use the override. With `code-scanning-wait-minutes: 0` this is
-  a warning instead.
+  quick pushes), or the newest analysis of a category cannot be found, the
+  gate fails closed: re-run the release from the latest commit, or use the
+  override. With `code-scanning-wait-minutes: 0` a moved ref is a warning
+  instead.
 - **Dependabot is default-branch only.** The API has no ref filter, so on any
   other ref (for example `stable/*`) the check is skipped with a warning.
 - **Callers using `!cancelled()` or `always()`** on the publish job must add

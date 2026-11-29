@@ -99,17 +99,17 @@ const BASELINE_WINDOW_MS = 60 * 60_000;
 
 /**
  * Decides whether code scanning has analysed `sha` with every tool/category
- * that analysed the baseline: the newest commit whose analyses all predate
- * `sha`'s first one, so a newer commit's partial run cannot stand in for it.
+ * that analysed the baseline: the nearest of `ancestors` (sha's history,
+ * newest first) with any analysis. Ancestry, not timing, picks it, so a newer
+ * commit whose scan happened to finish first cannot stand in for it. With no
+ * analysed ancestor, every category seen is required (fails closed).
  * `analyses` comes from GET /code-scanning/analyses?ref=... (any order).
  * Analyses with an `error` never count as coverage.
  */
-export function analysisCoverage(analyses, sha) {
+export function analysisCoverage(analyses, sha, ancestors) {
   const mine = analyses.filter((a) => a.commit_sha === sha);
-  const firstMine = mine.length ? Math.min(...mine.map(createdAt)) : Infinity;
-  const baselineSha = [...analyses]
-    .filter((a) => a.commit_sha !== sha && createdAt(a) < firstMine)
-    .sort((a, b) => createdAt(b) - createdAt(a))[0]?.commit_sha;
+  const analysed = new Set(analyses.map((a) => a.commit_sha));
+  const baselineSha = ancestors.find((c) => c !== sha && analysed.has(c));
 
   const present = new Set(mine.filter((a) => !a.error).map(analysisKey));
   const failures = new Map();
@@ -117,11 +117,9 @@ export function analysisCoverage(analyses, sha) {
     if (a.error && !present.has(analysisKey(a))) failures.set(analysisKey(a), a.error);
   }
   const expected = new Set(
-    baselineSha
-      ? analyses.filter((a) => a.commit_sha === baselineSha).map(analysisKey)
-      : present,
+    (baselineSha ? analyses.filter((a) => a.commit_sha === baselineSha) : analyses).map(analysisKey),
   );
-  for (const k of failures.keys()) expected.add(k);
+  for (const k of [...present, ...failures.keys()]) expected.add(k);
   const missing = [...expected].filter((k) => !present.has(k));
   return {
     hasAny: analyses.length > 0,
@@ -139,11 +137,11 @@ export function analysisCoverage(analyses, sha) {
  * `notBefore` (no analysis of `sha` can be older) and past the baseline
  * commit's analyses, so its tool/category set is complete.
  */
-export function windowIsSufficient(analyses, sha, notBefore) {
+export function windowIsSufficient(analyses, sha, notBefore, ancestors) {
   if (!analyses.length) return false;
   const oldest = Math.min(...analyses.map(createdAt));
   if (oldest >= notBefore) return false;
-  const { baselineSha } = analysisCoverage(analyses, sha);
+  const { baselineSha } = analysisCoverage(analyses, sha, ancestors);
   if (!baselineSha) return false;
   const baselineNewest = Math.max(
     ...analyses.filter((a) => a.commit_sha === baselineSha).map(createdAt),
@@ -152,9 +150,10 @@ export function windowIsSufficient(analyses, sha, notBefore) {
 }
 
 /**
- * The commit whose analysis now determines the ref's alerts for one of
- * `keys`, when that is not `sha`; otherwise null. Alerts listed by ref reflect
- * the newest successful analysis of each tool/category.
+ * For each of `keys`, the newest successful analysis in `analyses`. Alerts
+ * listed by ref reflect exactly these. Returns the first key whose newest
+ * analysis is for another commit (`moved`), and the keys with no successful
+ * analysis in the window (`unresolved`).
  */
 export function movedPast(analyses, sha, keys) {
   const newest = new Map();
@@ -163,11 +162,9 @@ export function movedPast(analyses, sha, keys) {
     const k = analysisKey(a);
     if (!newest.has(k) || createdAt(a) > createdAt(newest.get(k))) newest.set(k, a);
   }
-  for (const k of keys) {
-    const a = newest.get(k);
-    if (a && a.commit_sha !== sha) return a.commit_sha;
-  }
-  return null;
+  const unresolved = keys.filter((k) => !newest.has(k));
+  const moved = keys.map((k) => newest.get(k)).find((a) => a && a.commit_sha !== sha)?.commit_sha ?? null;
+  return { moved, unresolved };
 }
 
 function severityRank(severity) {
@@ -344,15 +341,20 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export const MAX_ANALYSIS_PAGES = 10;
 
-/** Pages newest-first through the ref's analyses until the window suffices. */
-function fetchAnalyses(api, repo, query, sha, notBefore) {
+const ANALYSES_ORDER = "sort=created&direction=desc&per_page=100";
+
+/**
+ * Pages newest-first through the ref's analyses until `enough(all)` holds or
+ * the pages run out. `truncated` means the page cap was hit first.
+ */
+function fetchAnalyses(api, repo, query, enough) {
   const all = [];
   for (let page = 1; page <= MAX_ANALYSIS_PAGES; page++) {
-    const res = api([`repos/${repo}/code-scanning/analyses?${query}&per_page=100&page=${page}`]);
+    const res = api([`repos/${repo}/code-scanning/analyses?${query}&${ANALYSES_ORDER}&page=${page}`]);
     if (!res.ok) return res;
     const items = res.data ?? [];
     all.push(...items);
-    if (items.length < 100 || windowIsSufficient(all, sha, notBefore)) return { ok: true, data: all };
+    if (items.length < 100 || enough(all)) return { ok: true, data: all };
   }
   return { ok: true, data: all, truncated: true };
 }
@@ -365,20 +367,24 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
   const deadline = now() + waitMinutes * 60_000;
   const query = `ref=${encodeURIComponent(ref)}`;
 
-  // No analysis of the commit can predate it, which bounds how far back to page.
-  const commit = api([`repos/${repo}/commits/${sha}`]);
-  if (!commit.ok) return fail(`reading commit ${sha} failed: ${commit.message}`);
-  const committed = Date.parse(commit.data?.commit?.committer?.date);
+  // The commit's history, newest first: its ancestors pick the baseline, and
+  // its date bounds how far back to page (no analysis of it can be older).
+  const history = api([`repos/${repo}/commits?sha=${sha}&per_page=100`]);
+  if (!history.ok) return fail(`reading the history of ${sha} failed: ${history.message}`);
+  const commits = history.data ?? [];
+  if (commits[0]?.sha !== sha) return fail(`could not read commit ${sha}.`);
+  const ancestors = commits.slice(1).map((c) => c.sha);
+  const committed = Date.parse(commits[0].commit?.committer?.date);
   const notBefore = Number.isFinite(committed) ? committed - BASELINE_WINDOW_MS : -Infinity;
 
   let coverage;
   for (;;) {
-    const res = fetchAnalyses(api, repo, query, sha, notBefore);
+    const res = fetchAnalyses(api, repo, query, (all) => windowIsSufficient(all, sha, notBefore, ancestors));
     if (!res.ok) {
       if (isMissing(res)) return { status: "missing", message: `no code scanning analyses for ${ref} (${res.message}).${tagHint}`, alerts: [] };
       return fail(`listing analyses failed: ${res.message}`);
     }
-    coverage = analysisCoverage(res.data, sha);
+    coverage = analysisCoverage(res.data, sha, ancestors);
     if (!coverage.hasAny) return { status: "missing", message: `no code scanning analyses for ${ref}.${tagHint}`, alerts: [] };
     if (coverage.failed.length) {
       return fail(`code scanning failed to analyse ${sha} (${coverage.failed.join("; ")}). Re-run the analysis, then re-run this release.`);
@@ -417,9 +423,12 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
   // Alerts listed by ref describe the newest analysis of each category. Checked
   // after listing, so a push that lands during collection is caught too.
   if (coverage.complete) {
-    const after = api([`repos/${repo}/code-scanning/analyses?${query}&per_page=100`]);
+    const after = fetchAnalyses(api, repo, query, (all) => !movedPast(all, sha, coverage.present).unresolved.length);
     if (!after.ok) return fail(`re-reading analyses failed: ${after.message}`);
-    const moved = movedPast(after.data ?? [], sha, coverage.present);
+    const { moved, unresolved } = movedPast(after.data, sha, coverage.present);
+    if (unresolved.length) {
+      return fail(`could not establish the latest analysis of ${ref} for ${unresolved.join(", ")}, so its alerts may describe another commit.`);
+    }
     if (moved) {
       const text = `${ref} has moved on to ${moved.slice(0, 12)}, so its open alerts describe that commit rather than ${sha.slice(0, 12)}.`;
       if (waitMinutes > 0) return fail(`${text} Re-run the release from the latest commit, or use the override.`);

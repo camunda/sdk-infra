@@ -20,7 +20,8 @@
 #
 # Alert types:
 #   code-scanning    Alerts on `ref` once the commit `sha` has been analysed by
-#                    every tool/category that analysed the commit before it.
+#                    every tool/category that analysed its nearest analysed
+#                    ancestor.
 #                    A failed analysis, or the ref's alerts having moved on to
 #                    another commit by the time they are read, blocks.
 #                    Only alerts with a security severity count; quality rules

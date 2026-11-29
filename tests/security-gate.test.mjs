@@ -28,6 +28,8 @@ const PREV = "b".repeat(40);
 const NEXT = "c".repeat(40);
 const OLDER = "d".repeat(40);
 const T0 = Date.parse("2026-12-01T00:00:00Z");
+// SHA's history, newest first, excluding SHA itself.
+const HISTORY = [PREV, OLDER];
 
 /** A code scanning analysis created `minutes` after T0. */
 const analysis = (commit_sha, category, minutes, error = "") => ({
@@ -77,40 +79,52 @@ describe("checkOverride", () => {
 describe("analysisCoverage", () => {
   it("is incomplete until every category of the baseline commit has analysed sha", () => {
     const analyses = [analysis(SHA, "js", 30), analysis(PREV, "js", 10), analysis(PREV, "actions", 9)];
-    const c = analysisCoverage(analyses, SHA);
+    const c = analysisCoverage(analyses, SHA, HISTORY);
     assert.equal(c.complete, false);
     assert.deepEqual(c.missing, ["CodeQL|actions"]);
   });
 
   it("is complete once all categories have analysed sha", () => {
     const analyses = [analysis(SHA, "actions", 31), analysis(SHA, "js", 30), analysis(PREV, "js", 10), analysis(PREV, "actions", 9)];
-    assert.equal(analysisCoverage(analyses, SHA).complete, true);
+    assert.equal(analysisCoverage(analyses, SHA, HISTORY).complete, true);
   });
 
-  it("takes the baseline from before sha, not from a newer commit's partial run", () => {
+  it("takes the baseline from sha's ancestors, not from a newer commit's partial run", () => {
     const analyses = [analysis(NEXT, "js", 40), analysis(SHA, "js", 30), analysis(PREV, "js", 10), analysis(PREV, "actions", 9)];
-    const c = analysisCoverage(analyses, SHA);
+    const c = analysisCoverage(analyses, SHA, HISTORY);
     assert.equal(c.baselineSha, PREV);
     assert.equal(c.complete, false);
   });
 
+  it("ignores a newer commit whose scan finished before sha's", () => {
+    const analyses = [analysis(SHA, "js", 30), analysis(NEXT, "js", 25), analysis(PREV, "js", 10), analysis(PREV, "actions", 9)];
+    const c = analysisCoverage(analyses, SHA, HISTORY);
+    assert.equal(c.baselineSha, PREV);
+    assert.deepEqual(c.missing, ["CodeQL|actions"]);
+  });
+
+  it("requires every category seen when no ancestor has been analysed", () => {
+    const analyses = [analysis(SHA, "js", 30), analysis(NEXT, "actions", 25)];
+    assert.deepEqual(analysisCoverage(analyses, SHA, HISTORY).missing, ["CodeQL|actions"]);
+  });
+
   it("does not count a failed analysis as coverage", () => {
     const analyses = [analysis(SHA, "js", 30, "extraction failed"), analysis(PREV, "js", 10)];
-    const c = analysisCoverage(analyses, SHA);
+    const c = analysisCoverage(analyses, SHA, HISTORY);
     assert.equal(c.complete, false);
     assert.deepEqual(c.failed, ["CodeQL|js: extraction failed"]);
   });
 
   it("is incomplete when sha has not been analysed at all", () => {
-    assert.equal(analysisCoverage([analysis(PREV, "js", 10)], SHA).complete, false);
+    assert.equal(analysisCoverage([analysis(PREV, "js", 10)], SHA, HISTORY).complete, false);
   });
 });
 
 describe("movedPast", () => {
   it("reports the commit whose analysis now determines the ref's alerts", () => {
     const analyses = [analysis(NEXT, "js", 40), analysis(SHA, "js", 30), analysis(SHA, "actions", 31)];
-    assert.equal(movedPast(analyses, SHA, ["CodeQL|js", "CodeQL|actions"]), NEXT);
-    assert.equal(movedPast(analyses, SHA, ["CodeQL|actions"]), null);
+    assert.deepEqual(movedPast(analyses, SHA, ["CodeQL|js", "CodeQL|actions"]), { moved: NEXT, unresolved: [] });
+    assert.deepEqual(movedPast(analyses, SHA, ["CodeQL|actions", "CodeQL|go"]), { moved: null, unresolved: ["CodeQL|go"] });
   });
 });
 
@@ -206,7 +220,7 @@ describe("collectCodeScanning", () => {
     const api = (args) => {
       const path = args.at(-1);
       calls.push(path);
-      if (path.includes("/commits/")) return { ok: true, data: { commit: { committer: { date: committed } } } };
+      if (path.includes("/commits?")) return { ok: true, data: [{ sha: SHA, commit: { committer: { date: committed } } }, ...HISTORY.map((sha) => ({ sha }))] };
       if (path.includes("/alerts")) return { ok: true, data: alertsPage };
       const page = Number(/[?&]page=(\d+)/.exec(path)?.[1] ?? 1);
       if (page === 1) poll = Math.min(poll + 1, polls.length - 1);
@@ -224,7 +238,8 @@ describe("collectCodeScanning", () => {
     const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api });
     assert.equal(r.status, "ok", r.message);
     assert.deepEqual(r.alerts, [{ number: 4, severity: "high", rule: "js/xss", path: undefined, url: "u" }]);
-    assert.equal(calls.filter((c) => c.includes("&page=1")).length, 2);
+    // Two polls, then the recheck after listing alerts.
+    assert.equal(calls.filter((c) => c.includes("&page=1")).length, 3);
   });
 
   it("pages back until it finds an older analysis of the commit", async () => {
@@ -242,6 +257,13 @@ describe("collectCodeScanning", () => {
     const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api });
     assert.equal(r.status, "error");
     assert.match(r.message, /moved on to c{12}/);
+  });
+
+  it("fails closed when the recheck cannot find a checked category's latest analysis", async () => {
+    const { api } = fakeApi([done, [analysis(NEXT, "other", 40)]]);
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api });
+    assert.equal(r.status, "error");
+    assert.match(r.message, /could not establish the latest analysis/);
   });
 
   it("errors at once when the commit's analysis failed", async () => {
