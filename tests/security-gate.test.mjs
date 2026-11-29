@@ -1,0 +1,257 @@
+// Tests for .github/scripts/security-gate.mjs, the decision logic behind
+// .github/workflows/sdk-security-gate.yml. A bug here either lets a release
+// through with open alerts or blocks every SDK's release, so the policy is
+// exercised directly.
+//
+// Uses node:test (zero dependencies). Run with: node --test tests/
+
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  analysisCoverage,
+  checkOverride,
+  collectCodeScanning,
+  evaluate,
+} from "../.github/scripts/security-gate.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const scriptPath = path.resolve(__dirname, "../.github/scripts/security-gate.mjs");
+
+const SHA = "a".repeat(40);
+const PREV = "b".repeat(40);
+
+const base = {
+  mode: "enforce",
+  threshold: "high",
+  alertTypes: "code-scanning,dependabot,secret-scanning",
+  onMissingCodeScanning: "fail",
+  ref: "refs/heads/main",
+  sha: SHA,
+  today: "2026-12-01",
+};
+const ok = (alerts = []) => ({ status: "ok", alerts });
+const clean = { "code-scanning": ok(), dependabot: ok(), "secret-scanning": ok() };
+
+describe("checkOverride", () => {
+  const today = "2026-12-01";
+
+  it("is active with a reason and an expiry within 30 days", () => {
+    const o = checkOverride({ reason: "hotfix for CVE-X", expires: "2026-12-31", today });
+    assert.equal(o.active, true);
+  });
+
+  for (const [name, reason, expires, pattern] of [
+    ["expired", "r", "2026-11-30", /expired on 2026-11-30/],
+    ["too far ahead", "r", "2027-01-01", /more than 30 days/],
+    ["missing reason", "", "2026-12-05", /needs a reason/],
+    ["missing expiry", "r", "", /needs an expiry/],
+    ["calendar-invalid date", "r", "2027-02-30", /not a valid/],
+  ]) {
+    it(`is inactive when ${name}`, () => {
+      const o = checkOverride({ reason, expires, today });
+      assert.equal(o.active, false);
+      assert.match(o.problem, pattern);
+    });
+  }
+});
+
+describe("analysisCoverage", () => {
+  const a = (commit_sha, category, tool = "CodeQL") => ({ commit_sha, category, tool: { name: tool } });
+
+  it("is incomplete until every category of the previous commit has analysed sha", () => {
+    const analyses = [a(SHA, "/language:js"), a(PREV, "/language:js"), a(PREV, "/language:actions")];
+    const c = analysisCoverage(analyses, SHA);
+    assert.equal(c.complete, false);
+    assert.deepEqual(c.missing, ["CodeQL|/language:actions"]);
+  });
+
+  it("is complete once all categories have analysed sha", () => {
+    const analyses = [a(SHA, "/language:actions"), a(SHA, "/language:js"), a(PREV, "/language:js"), a(PREV, "/language:actions")];
+    assert.equal(analysisCoverage(analyses, SHA).complete, true);
+  });
+
+  it("is incomplete when sha has not been analysed at all", () => {
+    assert.equal(analysisCoverage([a(PREV, "/language:js")], SHA).complete, false);
+  });
+});
+
+describe("evaluate", () => {
+  it("passes when there are no alerts", () => {
+    const v = evaluate(base, clean);
+    assert.equal(v.blocked, false);
+    assert.equal(v.outcome, "passed");
+  });
+
+  it("blocks on alerts at or above the threshold and lists them in the summary", () => {
+    const v = evaluate(base, {
+      ...clean,
+      "code-scanning": ok([
+        { number: 7, severity: "high", rule: "js/sql-injection", url: "https://x/7" },
+        { number: 8, severity: "medium", rule: "js/weak" },
+        { number: 9, severity: null, rule: "js/unused-variable" },
+      ]),
+      dependabot: ok([{ number: 3, severity: "critical", package: "lodash", ghsa: "GHSA-1" }]),
+    });
+    assert.equal(v.blocked, true);
+    assert.deepEqual(v.blocking.map((x) => `${x.type}#${x.number}`), ["code-scanning#7", "dependabot#3"]);
+    assert.match(v.summary, /\[#7\]\(https:\/\/x\/7\)/);
+    assert.match(v.summary, /1 below threshold, 1 without a security severity/);
+  });
+
+  it("blocks on any open secret scanning alert", () => {
+    const v = evaluate(base, { ...clean, "secret-scanning": ok([{ number: 1, secretType: "npm token" }]) });
+    assert.equal(v.blocked, true);
+  });
+
+  it("respects a lower threshold", () => {
+    const v = evaluate({ ...base, threshold: "medium" }, { ...clean, "code-scanning": ok([{ number: 8, severity: "medium" }]) });
+    assert.equal(v.blocked, true);
+  });
+
+  it("blocks when a result never arrived or the API failed", () => {
+    assert.equal(evaluate(base, { "code-scanning": ok(), dependabot: ok() }).blocked, true);
+    const v = evaluate(base, { ...clean, dependabot: { status: "error", message: "HTTP 403", alerts: [] } });
+    assert.equal(v.blocked, true);
+    assert.match(v.errors[0], /Dependabot: HTTP 403/);
+  });
+
+  it("passes a skipped check with a warning", () => {
+    const v = evaluate(base, { ...clean, dependabot: { status: "skipped", message: "not the default branch", alerts: [] } });
+    assert.equal(v.blocked, false);
+    assert.match(v.warnings.join(), /not the default branch/);
+  });
+
+  it("applies on-missing-code-scanning", () => {
+    const results = { ...clean, "code-scanning": { status: "missing", message: "none", alerts: [] } };
+    assert.equal(evaluate(base, results).blocked, true);
+    const warned = evaluate({ ...base, onMissingCodeScanning: "warn" }, results);
+    assert.equal(warned.blocked, false);
+    assert.equal(warned.warnings.length, 1);
+    assert.equal(evaluate({ ...base, onMissingCodeScanning: "pass" }, results).warnings.length, 0);
+  });
+
+  it("reports instead of blocking in report mode", () => {
+    const v = evaluate({ ...base, mode: "report" }, { ...clean, dependabot: ok([{ number: 3, severity: "high" }]) });
+    assert.equal(v.blocked, false);
+    assert.equal(v.outcome, "passed in report mode");
+  });
+
+  it("passes under a valid override, and ignores an expired one", () => {
+    const results = { ...clean, dependabot: ok([{ number: 3, severity: "high" }]) };
+    const overridden = evaluate({ ...base, overrideReason: "hotfix", overrideExpires: "2026-12-10" }, results);
+    assert.equal(overridden.blocked, false);
+    assert.match(overridden.summary, /under override until 2026-12-10: hotfix/);
+    const expired = evaluate({ ...base, overrideReason: "hotfix", overrideExpires: "2026-11-01" }, results);
+    assert.equal(expired.blocked, true);
+  });
+
+  it("fails closed on invalid configuration", () => {
+    assert.equal(evaluate({ ...base, mode: "reprot" }, clean).blocked, true);
+    assert.equal(evaluate({ ...base, threshold: "severe" }, clean).blocked, true);
+    assert.equal(evaluate({ ...base, alertTypes: "codescanning" }, clean).blocked, true);
+  });
+});
+
+describe("collectCodeScanning", () => {
+  const analyses = (shas) => shas.map((s) => ({ commit_sha: s, category: "/language:js", tool: { name: "CodeQL" } }));
+  const alertsPage = [[{ number: 4, rule: { id: "js/xss", security_severity_level: "high" }, html_url: "u" }]];
+
+  function fakeApi(analysesResponses) {
+    const calls = [];
+    const api = (args) => {
+      calls.push(args.join(" "));
+      if (args.at(-1).includes("/analyses")) return analysesResponses.shift();
+      return { ok: true, data: alertsPage };
+    };
+    return { api, calls };
+  }
+  const opts = { repo: "camunda/x", ref: "refs/heads/main", sha: SHA, pollSeconds: 1, wait: async () => {} };
+
+  it("waits for the commit's analysis, then lists the ref's open alerts", async () => {
+    const { api, calls } = fakeApi([{ ok: true, data: analyses([PREV]) }, { ok: true, data: analyses([SHA, PREV]) }]);
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api });
+    assert.equal(r.status, "ok");
+    assert.deepEqual(r.alerts, [{ number: 4, severity: "high", rule: "js/xss", path: undefined, url: "u" }]);
+    assert.equal(calls.filter((c) => c.includes("/analyses")).length, 2);
+  });
+
+  it("errors when the analysis does not arrive in time", async () => {
+    let t = 0;
+    const { api } = fakeApi([{ ok: true, data: analyses([PREV]) }, { ok: true, data: analyses([PREV]) }]);
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 1, api, now: () => (t += 60_000) });
+    assert.equal(r.status, "error");
+    assert.match(r.message, /did not finish analysing/);
+  });
+
+  it("reads the latest analysis with a warning when waiting is disabled", async () => {
+    const { api } = fakeApi([{ ok: true, data: analyses([PREV]) }]);
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 0, api });
+    assert.equal(r.status, "ok");
+    assert.match(r.message, /waiting is disabled/);
+  });
+
+  it("reports missing when code scanning is not enabled, with a hint for tag refs", async () => {
+    const { api } = fakeApi([{ ok: false, status: 403, message: "Code scanning is not enabled for this repository" }]);
+    const r = await collectCodeScanning({ ...opts, ref: "refs/tags/v1.2.3", waitMinutes: 5, api });
+    assert.equal(r.status, "missing");
+    assert.match(r.message, /set the gate's `ref` input/);
+  });
+
+  it("reports other API failures as errors", async () => {
+    const { api } = fakeApi([{ ok: false, status: 500, message: "boom" }]);
+    assert.equal((await collectCodeScanning({ ...opts, waitMinutes: 5, api })).status, "error");
+  });
+});
+
+describe("evaluate CLI", () => {
+  it("exits 1 and writes the blocking alert to the step summary", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "security-gate-test-"));
+    try {
+      const summary = path.join(dir, "summary.md");
+      const r = spawnSync(process.execPath, [scriptPath, "evaluate"], {
+        encoding: "utf8",
+        env: {
+          PATH: process.env.PATH,
+          GITHUB_STEP_SUMMARY: summary,
+          MODE: "enforce",
+          THRESHOLD: "high",
+          ALERT_TYPES: "dependabot,secret-scanning",
+          ON_MISSING_CODE_SCANNING: "fail",
+          REF: "main",
+          SHA,
+          DEPENDABOT_RESULT: JSON.stringify(ok([{ number: 12, severity: "critical", package: "tar" }])),
+          SECRET_SCANNING_RESULT: JSON.stringify(ok()),
+          COLLECT_RESULT: "success",
+        },
+      });
+      assert.equal(r.status, 1, r.stdout + r.stderr);
+      assert.match(r.stdout, /::error::Dependabot alert #12/);
+      assert.match(readFileSync(summary, "utf8"), /Security gate: blocked[\s\S]*#12 \| critical \| tar/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("blocks when the collect job failed without producing results", () => {
+    const r = spawnSync(process.execPath, [scriptPath, "evaluate"], {
+      encoding: "utf8",
+      env: {
+        PATH: process.env.PATH,
+        MODE: "enforce",
+        THRESHOLD: "high",
+        ALERT_TYPES: "secret-scanning",
+        ON_MISSING_CODE_SCANNING: "fail",
+        REF: "refs/heads/main",
+        SHA,
+        COLLECT_RESULT: "failure",
+      },
+    });
+    assert.equal(r.status, 1);
+    assert.match(r.stdout, /collect job finished with 'failure'/);
+  });
+});

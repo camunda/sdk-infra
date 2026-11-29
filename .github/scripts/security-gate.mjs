@@ -1,0 +1,415 @@
+#!/usr/bin/env node
+// Decision logic for .github/workflows/sdk-security-gate.yml.
+//
+// Two subcommands, both configured through environment variables:
+//
+//   code-scanning  Wait for code scanning to analyse the commit being
+//                  published, then list the open alerts on the ref. Writes a
+//                  result object to $OUTPUT. Never exits non-zero for an API
+//                  failure; that is recorded in the result so `evaluate` can
+//                  apply the mode (report vs enforce) to it.
+//
+//   evaluate       Combine the per-type results, apply the threshold, mode
+//                  and override, write the run summary, and exit 1 when the
+//                  release must be blocked.
+//
+// A result object has the shape
+//   { status: "ok" | "missing" | "skipped" | "error", message?, alerts: [...] }
+// where `missing` means the feature has no data for the ref (for example code
+// scanning was never run on it) and `skipped` means the gate chose not to look.
+//
+// Zero dependencies: only Node built-ins and the `gh` CLI.
+
+import { spawnSync } from "node:child_process";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+
+export const ALERT_TYPES = ["code-scanning", "dependabot", "secret-scanning"];
+export const SEVERITIES = ["low", "medium", "high", "critical"];
+export const MODES = ["enforce", "report"];
+export const MISSING_POLICIES = ["fail", "warn", "pass"];
+export const MAX_OVERRIDE_DAYS = 30;
+// Stays under the gate job's fixed timeout-minutes; expressions cannot do
+// arithmetic, so the timeout cannot be derived from the input.
+export const MAX_WAIT_MINUTES = 45;
+
+const TYPE_LABELS = {
+  "code-scanning": "Code scanning",
+  dependabot: "Dependabot",
+  "secret-scanning": "Secret scanning",
+};
+
+export function normalizeRef(ref) {
+  const trimmed = (ref ?? "").trim();
+  if (!trimmed) return "";
+  return trimmed.startsWith("refs/") ? trimmed : `refs/heads/${trimmed}`;
+}
+
+/** Parses a comma/space/newline separated list. Returns { types, unknown }. */
+export function parseAlertTypes(value) {
+  const items = (value ?? "")
+    .split(/[\s,]+/)
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  const types = ALERT_TYPES.filter((t) => items.includes(t));
+  const unknown = items.filter((t) => !ALERT_TYPES.includes(t));
+  return { types, unknown };
+}
+
+function parseIsoDate(value) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
+  const date = new Date(`${value}T00:00:00Z`);
+  // Rejects calendar-invalid dates such as 2026-02-30, which Date rolls over.
+  return date.toISOString().slice(0, 10) === value ? date : null;
+}
+
+/**
+ * Validates the override pair. `today` is a YYYY-MM-DD string (UTC).
+ * Returns { active, configured, problem? }. An override is active only when
+ * both a reason and an expiry are given and the expiry is today or later but
+ * no more than MAX_OVERRIDE_DAYS ahead.
+ */
+export function checkOverride({ reason, expires, today }) {
+  const r = (reason ?? "").trim();
+  const e = (expires ?? "").trim();
+  if (!r && !e) return { active: false, configured: false };
+
+  const fail = (problem) => ({ active: false, configured: true, problem });
+  if (!r) return fail("SECURITY_GATE_OVERRIDE_EXPIRES is set but SECURITY_GATE_OVERRIDE_REASON is empty; the override needs a reason.");
+  if (!e) return fail("SECURITY_GATE_OVERRIDE_REASON is set but SECURITY_GATE_OVERRIDE_EXPIRES is empty; the override needs an expiry (YYYY-MM-DD).");
+
+  const expiry = parseIsoDate(e);
+  if (!expiry) return fail(`SECURITY_GATE_OVERRIDE_EXPIRES '${e}' is not a valid YYYY-MM-DD date.`);
+  const now = parseIsoDate(today);
+  const days = Math.round((expiry - now) / 86_400_000);
+  if (days < 0) return fail(`The security gate override expired on ${e}. Remove SECURITY_GATE_OVERRIDE_REASON and SECURITY_GATE_OVERRIDE_EXPIRES, or extend the expiry.`);
+  if (days > MAX_OVERRIDE_DAYS) return fail(`SECURITY_GATE_OVERRIDE_EXPIRES '${e}' is more than ${MAX_OVERRIDE_DAYS} days away; overrides are for short-lived hotfixes.`);
+
+  return { active: true, configured: true, reason: r, expires: e };
+}
+
+/**
+ * Decides whether code scanning has analysed `sha` with every tool/category
+ * that analysed the ref's previous commit. `analyses` is the response of
+ * GET /code-scanning/analyses?ref=..., newest first.
+ */
+export function analysisCoverage(analyses, sha) {
+  const key = (a) => `${a.tool?.name ?? "unknown"}|${a.category ?? ""}`;
+  const present = new Set(analyses.filter((a) => a.commit_sha === sha).map(key));
+  const previous = analyses.find((a) => a.commit_sha !== sha)?.commit_sha;
+  const expected = new Set(
+    previous ? analyses.filter((a) => a.commit_sha === previous).map(key) : present,
+  );
+  const missing = [...expected].filter((k) => !present.has(k));
+  return {
+    hasAny: analyses.length > 0,
+    present: [...present],
+    expected: [...expected],
+    missing,
+    complete: present.size > 0 && missing.length === 0,
+  };
+}
+
+function severityRank(severity) {
+  return SEVERITIES.indexOf((severity ?? "").toLowerCase());
+}
+
+/** Splits a type's alerts into those at/above the threshold and the rest. */
+export function classifyAlerts(type, alerts, threshold) {
+  // Secret scanning alerts have no severity: every open one is a leaked credential.
+  if (type === "secret-scanning") return { blocking: alerts, below: [], unrated: [] };
+  const min = severityRank(threshold);
+  const blocking = [];
+  const below = [];
+  const unrated = [];
+  for (const alert of alerts) {
+    const rank = severityRank(alert.severity);
+    // Code scanning quality rules carry no security severity; they never block.
+    if (rank < 0) unrated.push(alert);
+    else if (rank >= min) blocking.push(alert);
+    else below.push(alert);
+  }
+  return { blocking, below, unrated };
+}
+
+function describeAlert(type, alert) {
+  if (type === "code-scanning") return [alert.rule, alert.path].filter(Boolean).join(" in ");
+  if (type === "dependabot") {
+    const pkg = [alert.ecosystem, alert.package].filter(Boolean).join(":");
+    return [pkg, alert.ghsa, alert.manifest && `(${alert.manifest})`].filter(Boolean).join(" ");
+  }
+  return alert.secretType ?? "secret";
+}
+
+const cell = (s) => String(s ?? "").replaceAll("|", "\\|").replaceAll("\n", " ");
+
+/**
+ * Applies the gate's policy. `config` holds the workflow inputs; `results`
+ * maps each alert type to a result object (or undefined when it never
+ * arrived). Returns { blocked, outcome, errors, warnings, blocking, summary }.
+ */
+export function evaluate(config, results) {
+  const errors = [];
+  const warnings = [];
+  const rows = [];
+  const blocking = [];
+
+  const mode = (config.mode ?? "").trim().toLowerCase();
+  if (!MODES.includes(mode)) errors.push(`Unknown mode '${config.mode}'; expected one of ${MODES.join(", ")}.`);
+  const threshold = (config.threshold ?? "").trim().toLowerCase();
+  if (!SEVERITIES.includes(threshold)) errors.push(`Unknown severity-threshold '${config.threshold}'; expected one of ${SEVERITIES.join(", ")}.`);
+  const onMissing = (config.onMissingCodeScanning ?? "").trim().toLowerCase();
+  if (!MISSING_POLICIES.includes(onMissing)) errors.push(`Unknown on-missing-code-scanning '${config.onMissingCodeScanning}'; expected one of ${MISSING_POLICIES.join(", ")}.`);
+
+  const { types, unknown } = parseAlertTypes(config.alertTypes);
+  if (unknown.length) errors.push(`Unknown alert-types: ${unknown.join(", ")}. Expected any of ${ALERT_TYPES.join(", ")}.`);
+  if (!types.length) errors.push("alert-types selects no alert types, so the gate would check nothing.");
+
+  const override = checkOverride({ reason: config.overrideReason, expires: config.overrideExpires, today: config.today });
+  if (override.problem) warnings.push(`Override ignored: ${override.problem}`);
+
+  for (const type of types) {
+    const label = TYPE_LABELS[type];
+    const result = results[type];
+    if (!result) {
+      errors.push(`${label}: no result was collected, so its alerts could not be checked.`);
+      rows.push([label, "error: no result"]);
+      continue;
+    }
+    if (result.message && result.status === "ok") warnings.push(`${label}: ${result.message}`);
+    if (result.status === "error") {
+      errors.push(`${label}: ${result.message ?? "failed to read alerts"}`);
+      rows.push([label, "error"]);
+      continue;
+    }
+    if (result.status === "skipped") {
+      warnings.push(`${label}: ${result.message ?? "skipped"}`);
+      rows.push([label, "skipped"]);
+      continue;
+    }
+    if (result.status === "missing") {
+      const msg = `${label}: ${result.message ?? "no data for this ref"}`;
+      if (type === "code-scanning" && onMissing === "pass") rows.push([label, "not enabled (allowed)"]);
+      else if (type === "code-scanning" && onMissing === "warn") {
+        warnings.push(msg);
+        rows.push([label, "not enabled (warning)"]);
+      } else {
+        errors.push(msg);
+        rows.push([label, "not enabled"]);
+      }
+      continue;
+    }
+    const split = classifyAlerts(type, result.alerts ?? [], threshold || "high");
+    for (const alert of split.blocking) blocking.push({ type, ...alert });
+    const parts = [`${split.blocking.length} blocking`];
+    if (type !== "secret-scanning") parts.push(`${split.below.length} below threshold`);
+    if (split.unrated.length) parts.push(`${split.unrated.length} without a security severity`);
+    rows.push([label, parts.join(", ")]);
+  }
+
+  const problems = blocking.length > 0 || errors.length > 0;
+  let outcome;
+  let blocked = false;
+  if (!problems) outcome = "passed";
+  else if (override.active) outcome = "passed under override";
+  else if (mode === "report") outcome = "passed in report mode";
+  else {
+    outcome = "blocked";
+    blocked = true;
+  }
+
+  if (override.active && !problems) {
+    warnings.push(`An override is set (expires ${override.expires}) but nothing needed it. Remove SECURITY_GATE_OVERRIDE_REASON and SECURITY_GATE_OVERRIDE_EXPIRES.`);
+  }
+
+  const lines = [];
+  lines.push(`## Security gate: ${outcome}`);
+  lines.push("");
+  lines.push(`Ref \`${config.ref}\` at \`${(config.sha ?? "").slice(0, 12)}\`. Threshold: **${threshold}** and above. Mode: **${mode}**.`);
+  lines.push("");
+  if (override.active && problems) {
+    lines.push(`> [!WARNING]`);
+    lines.push(`> Released under override until ${override.expires}: ${cell(override.reason)}`);
+    lines.push("");
+  } else if (blocked) {
+    lines.push(`> [!CAUTION]`);
+    lines.push(`> This release is blocked. Fix or dismiss the alerts below, or set the \`SECURITY_GATE_OVERRIDE_REASON\` and \`SECURITY_GATE_OVERRIDE_EXPIRES\` repo variables for a hotfix.`);
+    lines.push("");
+  }
+  lines.push("| Check | Result |", "| --- | --- |");
+  for (const [label, text] of rows) lines.push(`| ${label} | ${cell(text)} |`);
+  lines.push("");
+  if (blocking.length) {
+    lines.push("### Blocking alerts", "", "| Type | Alert | Severity | Detail |", "| --- | --- | --- | --- |");
+    for (const a of blocking) {
+      const link = a.url ? `[#${a.number}](${a.url})` : `#${a.number}`;
+      lines.push(`| ${TYPE_LABELS[a.type]} | ${link} | ${cell(a.severity ?? "n/a")} | ${cell(describeAlert(a.type, a))} |`);
+    }
+    lines.push("");
+  }
+  if (errors.length) {
+    lines.push("### Errors", "", ...errors.map((e) => `- ${e}`), "");
+  }
+  if (warnings.length) {
+    lines.push("### Warnings", "", ...warnings.map((w) => `- ${w}`), "");
+  }
+
+  return { blocked, outcome, errors, warnings, blocking, summary: lines.join("\n") };
+}
+
+// --- gh API helpers -------------------------------------------------------
+
+function gh(args) {
+  const r = spawnSync("gh", ["api", ...args], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+  if (r.status === 0) return { ok: true, data: JSON.parse(r.stdout || "null") };
+  const status = Number(/HTTP (\d{3})/.exec(r.stderr ?? "")?.[1]) || null;
+  let message = (r.stderr ?? "").trim() || r.error?.message || "gh api failed";
+  try {
+    message = JSON.parse(r.stdout).message || message;
+  } catch {
+    // The body was not JSON; keep stderr.
+  }
+  return { ok: false, status, message };
+}
+
+/** Code scanning has nothing for this ref, as opposed to a real failure. */
+function isMissing(res) {
+  return (
+    res.status === 404 ||
+    (res.status === 403 && /not enabled|advanced security/i.test(res.message))
+  );
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSeconds, api = gh, wait = sleep, now = Date.now }) {
+  const tagHint = ref.startsWith("refs/tags/")
+    ? " Code scanning does not analyse tags; set the gate's `ref` input to the branch the tag was cut from."
+    : "";
+  const deadline = now() + waitMinutes * 60_000;
+  const query = `ref=${encodeURIComponent(ref)}`;
+  let coverage;
+  for (;;) {
+    const res = api([`repos/${repo}/code-scanning/analyses?${query}&per_page=100`]);
+    if (!res.ok) {
+      if (isMissing(res)) return { status: "missing", message: `no code scanning analyses for ${ref} (${res.message}).${tagHint}`, alerts: [] };
+      return { status: "error", message: `listing analyses failed: ${res.message}`, alerts: [] };
+    }
+    coverage = analysisCoverage(res.data ?? [], sha);
+    if (!coverage.hasAny) return { status: "missing", message: `no code scanning analyses for ${ref}.${tagHint}`, alerts: [] };
+    if (coverage.complete) break;
+    if (now() >= deadline) break;
+    console.log(`Waiting for code scanning to analyse ${sha.slice(0, 12)}; outstanding: ${(coverage.present.length ? coverage.missing : coverage.expected).join(", ")}`);
+    await wait(pollSeconds * 1000);
+  }
+
+  let message;
+  if (!coverage.complete) {
+    const outstanding = (coverage.present.length ? coverage.missing : coverage.expected).join(", ");
+    if (waitMinutes > 0) {
+      return {
+        status: "error",
+        message: `code scanning did not finish analysing ${sha} within ${waitMinutes} minutes (outstanding: ${outstanding}), so its alerts would be stale.`,
+        alerts: [],
+      };
+    }
+    message = `waiting is disabled and ${sha.slice(0, 12)} has not been analysed by ${outstanding}; alerts reflect the latest analysis of ${ref}.`;
+  }
+
+  const res = api(["--paginate", "--slurp", `repos/${repo}/code-scanning/alerts?${query}&state=open&per_page=100`]);
+  if (!res.ok) {
+    if (isMissing(res)) return { status: "missing", message: `no code scanning alerts for ${ref} (${res.message}).${tagHint}`, alerts: [] };
+    return { status: "error", message: `listing alerts failed: ${res.message}`, alerts: [] };
+  }
+  const alerts = (res.data ?? []).flat().map((a) => ({
+    number: a.number,
+    severity: a.rule?.security_severity_level ?? null,
+    rule: a.rule?.id ?? a.rule?.name,
+    path: a.most_recent_instance?.location?.path,
+    url: a.html_url,
+  }));
+  return { status: "ok", ...(message ? { message } : {}), alerts };
+}
+
+// --- CLI ------------------------------------------------------------------
+
+function readResult(label, { file, json }) {
+  try {
+    if (file) return existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : undefined;
+    return json ? JSON.parse(json) : undefined;
+  } catch (err) {
+    return { status: "error", message: `could not parse the ${label} result: ${err.message}`, alerts: [] };
+  }
+}
+
+async function main(command) {
+  const env = process.env;
+  if (command === "code-scanning") {
+    const requested = Number(env.WAIT_MINUTES ?? 0);
+    if (!Number.isFinite(requested) || requested < 0) {
+      writeFileSync(env.OUTPUT, JSON.stringify({ status: "error", message: `code-scanning-wait-minutes '${env.WAIT_MINUTES}' is not a non-negative number.`, alerts: [] }));
+      return 0;
+    }
+    if (requested > MAX_WAIT_MINUTES) console.log(`::warning::code-scanning-wait-minutes ${requested} is capped at ${MAX_WAIT_MINUTES}.`);
+    const result = await collectCodeScanning({
+      repo: env.REPO,
+      ref: normalizeRef(env.REF),
+      sha: env.SHA,
+      waitMinutes: Math.min(requested, MAX_WAIT_MINUTES),
+      pollSeconds: Number(env.POLL_SECONDS ?? 30),
+    });
+    writeFileSync(env.OUTPUT, JSON.stringify(result));
+    console.log(`Code scanning: ${result.status}${result.message ? ` - ${result.message}` : ""} (${result.alerts.length} open alerts)`);
+    return 0;
+  }
+
+  if (command === "evaluate") {
+    const results = {
+      "code-scanning": readResult("code scanning", { file: env.CODE_SCANNING_FILE }),
+      dependabot: readResult("Dependabot", { json: env.DEPENDABOT_RESULT }),
+      "secret-scanning": readResult("secret scanning", { json: env.SECRET_SCANNING_RESULT }),
+    };
+    // The collect job failed outright (for example the runner died) rather
+    // than recording an error, so its types have no trustworthy result.
+    if (env.COLLECT_RESULT && !["success", "skipped"].includes(env.COLLECT_RESULT)) {
+      for (const type of ["dependabot", "secret-scanning"]) {
+        results[type] ??= { status: "error", message: `the collect job finished with '${env.COLLECT_RESULT}'.`, alerts: [] };
+      }
+    }
+    const verdict = evaluate(
+      {
+        mode: env.MODE,
+        threshold: env.THRESHOLD,
+        alertTypes: env.ALERT_TYPES,
+        onMissingCodeScanning: env.ON_MISSING_CODE_SCANNING,
+        overrideReason: env.OVERRIDE_REASON,
+        overrideExpires: env.OVERRIDE_EXPIRES,
+        ref: normalizeRef(env.REF),
+        sha: env.SHA,
+        today: new Date().toISOString().slice(0, 10),
+      },
+      results,
+    );
+    if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, `${verdict.summary}\n`);
+    console.log(verdict.summary);
+    const level = verdict.blocked ? "error" : "warning";
+    for (const e of verdict.errors) console.log(`::${level}::${e}`);
+    for (const a of verdict.blocking) console.log(`::${level}::${TYPE_LABELS[a.type]} alert #${a.number} (${a.severity ?? "secret"}): ${describeAlert(a.type, a)} ${a.url ?? ""}`);
+    for (const w of verdict.warnings) console.log(`::warning::${w}`);
+    console.log(`Security gate ${verdict.outcome}.`);
+    return verdict.blocked ? 1 : 0;
+  }
+
+  console.error("usage: security-gate.mjs <code-scanning|evaluate>");
+  return 2;
+}
+
+if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
+  main(process.argv[2]).then(
+    (code) => process.exit(code),
+    (err) => {
+      console.error(err);
+      process.exit(1);
+    },
+  );
+}

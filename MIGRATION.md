@@ -85,6 +85,67 @@ guard:
     expires: ${{ vars.SPEC_REF_OVERRIDE_EXPIRES }}
 ```
 
+### 1.4 Security gate
+
+Blocks publishing while the release ref has open security alerts. Add a job to
+the release workflow and list it in the publish job's `needs`:
+
+```yaml
+security-gate:
+  permissions:
+    contents: read
+    security-events: read
+    id-token: write   # Vault login in the gate's read-only collect job
+  uses: camunda/sdk-infra/.github/workflows/sdk-security-gate.yml@v1
+  with:
+    # Rollout: start with `mode: report`, triage the existing alerts, then
+    # remove it (the default is `enforce`).
+    mode: report
+    override-reason: ${{ vars.SECURITY_GATE_OVERRIDE_REASON }}
+    override-expires: ${{ vars.SECURITY_GATE_OVERRIDE_EXPIRES }}
+  secrets:
+    VAULT_ADDR: ${{ secrets.VAULT_ADDR }}
+    VAULT_JWT_PATH: ${{ secrets.VAULT_JWT_PATH }}
+    VAULT_JWT_ROLE: ${{ secrets.VAULT_JWT_ROLE }}
+    VAULT_JWT_AUDIENCE: ${{ secrets.VAULT_JWT_AUDIENCE }}
+
+publish:
+  needs: [security-gate, build]
+  # Only needed if the job uses !cancelled()/always(): a failed or skipped
+  # gate must still block.
+  if: ${{ !cancelled() && needs.security-gate.result == 'success' && needs.build.result == 'success' }}
+```
+
+Per-trigger notes:
+
+- **Tag- or release-triggered publish** (Rust, `hub-public-api-client`): code
+  scanning does not analyse tags, so pass the branch the tag was cut from, e.g.
+  `ref: refs/heads/main`. `sha` defaults to the tagged commit.
+- **`stable/*` branches**: Dependabot alerts only describe the default branch,
+  so that check is skipped there with a warning. Code scanning and secret
+  scanning still apply.
+
+Inputs worth knowing:
+
+| Input | Default | Meaning |
+|---|---|---|
+| `severity-threshold` | `high` | Block on alerts at or above `low`/`medium`/`high`/`critical`. Secret scanning alerts always block. Code scanning alerts without a security severity (quality rules) never block. |
+| `alert-types` | `code-scanning,dependabot,secret-scanning` | Use `code-scanning` until the `camunda-sdk-automation` App has read on Dependabot and secret scanning alerts. |
+| `on-missing-code-scanning` | `fail` | `fail`, `warn` or `pass` when the ref has no code scanning analyses. |
+| `code-scanning-wait-minutes` | `20` | Wait for the published commit's analysis (cap 45; `0` reads the latest analysis without waiting). Timing out blocks. |
+| `mode` | `enforce` | `report` turns findings and gate errors into warnings. |
+
+**Hotfix override.** Normally you fix the alert, or dismiss it in the Security
+tab if it is a false positive or an accepted risk. To publish anyway, set two
+repo variables:
+
+- `SECURITY_GATE_OVERRIDE_REASON`: why, shown in the run summary.
+- `SECURITY_GATE_OVERRIDE_EXPIRES`: `YYYY-MM-DD`, at most 30 days ahead.
+
+While the override is valid, the gate passes and reports what it would have
+blocked. Delete both variables after the release. An expired or malformed
+override is ignored with a warning.
+
 ## Phase 2: Composite actions (Docker, snippets, coverage)
 
 ### 2.1 Docker stack

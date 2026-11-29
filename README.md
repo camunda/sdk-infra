@@ -29,7 +29,7 @@ API clients: spec bundling, the spec-ref guard, operation coverage and the agent
 (sections 1, 5 and 6 below, `sdk-spec-ref-guard.yml`, `sdk-detect-new-ops.yml`), and the
 integration-test stack (section 3, `docker/`), which runs an Orchestration Cluster, not the SaaS
 Console. The Console API clients reuse the README snippet sync, commitlint, issue labelling, the
-shared configs, `sdk-breaking-change-guard.yml` and `sdk-slack-notify.yml`.
+shared configs, `sdk-breaking-change-guard.yml`, `sdk-security-gate.yml` and `sdk-slack-notify.yml`.
 
 The shared release config gives `main` an alpha prerelease role and needs a `stable/N` branch
 named by `CAMUNDA_SDK_CURRENT_STABLE_MAJOR` as the release branch. Until both exist,
@@ -266,7 +266,25 @@ Automating both steps (auto-merging clean backports, and rebuilding drafted ones
 
 PRs from forks get no secrets on `pull_request`; backport those with a `/backport` comment.
 
-### 9. Shared configs
+### 9. Security gate (reusable workflow)
+
+Blocks the publish job while the release ref has open code scanning, Dependabot or secret
+scanning alerts at `high` or above. Setup, the per-trigger `ref` input and the hotfix
+override are covered in [MIGRATION.md § 1.4](MIGRATION.md#14-security-gate).
+
+```yaml
+security-gate:
+  permissions: { contents: read, security-events: read, id-token: write }
+  uses: camunda/sdk-infra/.github/workflows/sdk-security-gate.yml@v1
+  with:
+    override-reason: ${{ vars.SECURITY_GATE_OVERRIDE_REASON }}
+    override-expires: ${{ vars.SECURITY_GATE_OVERRIDE_EXPIRES }}
+  secrets: inherit
+publish:
+  needs: [security-gate]
+```
+
+### 10. Shared configs
 
 ```js
 // commitlint.config.cjs

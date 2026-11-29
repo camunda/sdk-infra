@@ -92,6 +92,7 @@ The currently promoted stable major is set via the `CAMUNDA_SDK_CURRENT_STABLE_M
 | `sdk-commitlint.yml` | Lint PR commit messages |
 | `sdk-breaking-change-guard.yml` | Fail PR CI when commits contain `BREAKING CHANGE:` notes in body/footer that would trigger a major version bump; bypassed by the `breaking-change-approved` label |
 | `sdk-spec-ref-guard.yml` | Validate `SPEC_REF` overrides with expiry |
+| `sdk-security-gate.yml` | Block a release while the published ref has open code scanning, Dependabot or secret scanning alerts at or above `severity-threshold` (default `high`; secret scanning alerts always block). Waits for code scanning to analyse the published commit. Gate errors block like findings do. `mode: report` only warns. Hotfix override via the `SECURITY_GATE_OVERRIDE_REASON` + `SECURITY_GATE_OVERRIDE_EXPIRES` repo variables (≤30 days). Callers must grant `contents: read`, `security-events: read`, `id-token: write` (Vault, used only by the read-only `collect` job) and list the gate in the publish job's `needs` — see "The security gate" below |
 | `sdk-detect-new-ops.yml` | Detect operations missing SDK example coverage; opens per-SDK issues and a cross-linked summary (requires `SDK_ISSUE_TOKEN` secret for cross-repo issues) |
 | `scheduled-detect-new-ops.yml` | Scheduled daily check for SDK coverage gaps with cross-repo issue creation. A thin caller: it bundles the spec, then delegates to `sdk-detect-new-ops.yml` |
 | `sdk-agent-example-coverage.yml` | Resolve a `new-operations` coverage issue by running the Copilot CLI and opening a PR. Callers supply `language`, `issue-number` and `verify-commands` |
@@ -125,6 +126,38 @@ That is why `sdk-coverage-gap-dispatch.yml` reaches the detector with a
 check this list — and prefer passing `permission-<name>` to
 `actions/create-github-app-token`, which fails loudly at mint time instead of
 leaving a 403 to surface from the call itself.
+
+`sdk-security-gate.yml` needs two read permissions the installation does not
+have yet: **Dependabot alerts** (`vulnerability_alerts`) and **secret scanning
+alerts**. Until they are granted, its `dependabot` and `secret-scanning` checks
+fail at mint time, which blocks an enforcing gate. Pass
+`alert-types: code-scanning` (or `mode: report`) in the meantime.
+
+#### The security gate
+
+`sdk-security-gate.yml` is wired into each SDK's release workflow as a job the
+publish job `needs`. The points below are deliberate:
+
+- **Two jobs.** Vault login needs `id-token: write`, so `collect` holds it and
+  nothing else writable, checks nothing out, and only lists Dependabot and
+  secret scanning alerts. `gate` lists code scanning alerts with `GITHUB_TOKEN`
+  and decides, with no `id-token`. The App token cannot move between jobs: an
+  output that contains a masked value is dropped.
+- **Fail closed.** API errors, a failed `collect`, a missing result, an
+  unknown input value or a code scanning timeout are all errors. They block in
+  `enforce` mode and are never read as "no alerts". The `collect` steps use
+  `continue-on-error` only so that `gate` can apply `mode` and the override to
+  the failure.
+- **Fresh code scanning results.** CodeQL runs on the same push as the release,
+  so `gate` waits (`code-scanning-wait-minutes`, default 20, cap 45) until the
+  published commit is analysed by every tool and category that analysed the
+  ref's previous commit. Tags are never analysed, so tag- and release-triggered
+  callers pass `ref: refs/heads/<branch>`.
+- **Dependabot is default-branch only.** The API has no ref filter, so on any
+  other ref (for example `stable/*`) the check is skipped with a warning.
+- **Callers using `!cancelled()` or `always()`** on the publish job must add
+  `needs.security-gate.result == 'success'`. Otherwise a failed or skipped
+  gate does not stop the publish.
 
 #### The agent workflows
 
