@@ -17,6 +17,7 @@ import {
   checkOverride,
   collectCodeScanning,
   evaluate,
+  movedPast,
 } from "../.github/scripts/security-gate.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -24,6 +25,18 @@ const scriptPath = path.resolve(__dirname, "../.github/scripts/security-gate.mjs
 
 const SHA = "a".repeat(40);
 const PREV = "b".repeat(40);
+const NEXT = "c".repeat(40);
+const OLDER = "d".repeat(40);
+const T0 = Date.parse("2026-12-01T00:00:00Z");
+
+/** A code scanning analysis created `minutes` after T0. */
+const analysis = (commit_sha, category, minutes, error = "") => ({
+  commit_sha,
+  category,
+  tool: { name: "CodeQL" },
+  created_at: new Date(T0 + minutes * 60_000).toISOString(),
+  error,
+});
 
 const base = {
   mode: "enforce",
@@ -51,6 +64,7 @@ describe("checkOverride", () => {
     ["missing reason", "", "2026-12-05", /needs a reason/],
     ["missing expiry", "r", "", /needs an expiry/],
     ["calendar-invalid date", "r", "2027-02-30", /not a valid/],
+    ["out-of-range month", "r", "2026-13-01", /not a valid/],
   ]) {
     it(`is inactive when ${name}`, () => {
       const o = checkOverride({ reason, expires, today });
@@ -61,22 +75,42 @@ describe("checkOverride", () => {
 });
 
 describe("analysisCoverage", () => {
-  const a = (commit_sha, category, tool = "CodeQL") => ({ commit_sha, category, tool: { name: tool } });
-
-  it("is incomplete until every category of the previous commit has analysed sha", () => {
-    const analyses = [a(SHA, "/language:js"), a(PREV, "/language:js"), a(PREV, "/language:actions")];
+  it("is incomplete until every category of the baseline commit has analysed sha", () => {
+    const analyses = [analysis(SHA, "js", 30), analysis(PREV, "js", 10), analysis(PREV, "actions", 9)];
     const c = analysisCoverage(analyses, SHA);
     assert.equal(c.complete, false);
-    assert.deepEqual(c.missing, ["CodeQL|/language:actions"]);
+    assert.deepEqual(c.missing, ["CodeQL|actions"]);
   });
 
   it("is complete once all categories have analysed sha", () => {
-    const analyses = [a(SHA, "/language:actions"), a(SHA, "/language:js"), a(PREV, "/language:js"), a(PREV, "/language:actions")];
+    const analyses = [analysis(SHA, "actions", 31), analysis(SHA, "js", 30), analysis(PREV, "js", 10), analysis(PREV, "actions", 9)];
     assert.equal(analysisCoverage(analyses, SHA).complete, true);
   });
 
+  it("takes the baseline from before sha, not from a newer commit's partial run", () => {
+    const analyses = [analysis(NEXT, "js", 40), analysis(SHA, "js", 30), analysis(PREV, "js", 10), analysis(PREV, "actions", 9)];
+    const c = analysisCoverage(analyses, SHA);
+    assert.equal(c.baselineSha, PREV);
+    assert.equal(c.complete, false);
+  });
+
+  it("does not count a failed analysis as coverage", () => {
+    const analyses = [analysis(SHA, "js", 30, "extraction failed"), analysis(PREV, "js", 10)];
+    const c = analysisCoverage(analyses, SHA);
+    assert.equal(c.complete, false);
+    assert.deepEqual(c.failed, ["CodeQL|js: extraction failed"]);
+  });
+
   it("is incomplete when sha has not been analysed at all", () => {
-    assert.equal(analysisCoverage([a(PREV, "/language:js")], SHA).complete, false);
+    assert.equal(analysisCoverage([analysis(PREV, "js", 10)], SHA).complete, false);
+  });
+});
+
+describe("movedPast", () => {
+  it("reports the commit whose analysis now determines the ref's alerts", () => {
+    const analyses = [analysis(NEXT, "js", 40), analysis(SHA, "js", 30), analysis(SHA, "actions", 31)];
+    assert.equal(movedPast(analyses, SHA, ["CodeQL|js", "CodeQL|actions"]), NEXT);
+    assert.equal(movedPast(analyses, SHA, ["CodeQL|actions"]), null);
   });
 });
 
@@ -158,38 +192,75 @@ describe("evaluate", () => {
 });
 
 describe("collectCodeScanning", () => {
-  const analyses = (shas) => shas.map((s) => ({ commit_sha: s, category: "/language:js", tool: { name: "CodeQL" } }));
   const alertsPage = [[{ number: 4, rule: { id: "js/xss", security_severity_level: "high" }, html_url: "u" }]];
+  const committed = new Date(T0 + 20 * 60_000).toISOString();
 
-  function fakeApi(analysesResponses) {
+  /**
+   * `polls` is one list of analyses (newest first) per poll; a poll's list is
+   * served 100 per page. The last entry is reused for the re-check made after
+   * listing alerts.
+   */
+  function fakeApi(polls) {
     const calls = [];
+    let poll = -1;
     const api = (args) => {
-      calls.push(args.join(" "));
-      if (args.at(-1).includes("/analyses")) return analysesResponses.shift();
-      return { ok: true, data: alertsPage };
+      const path = args.at(-1);
+      calls.push(path);
+      if (path.includes("/commits/")) return { ok: true, data: { commit: { committer: { date: committed } } } };
+      if (path.includes("/alerts")) return { ok: true, data: alertsPage };
+      const page = Number(/[?&]page=(\d+)/.exec(path)?.[1] ?? 1);
+      if (page === 1) poll = Math.min(poll + 1, polls.length - 1);
+      const list = polls[poll];
+      if (!Array.isArray(list)) return list;
+      return { ok: true, data: list.slice((page - 1) * 100, page * 100) };
     };
     return { api, calls };
   }
   const opts = { repo: "camunda/x", ref: "refs/heads/main", sha: SHA, pollSeconds: 1, wait: async () => {} };
+  const done = [analysis(SHA, "js", 30), analysis(PREV, "js", 10), analysis(OLDER, "js", -100)];
 
   it("waits for the commit's analysis, then lists the ref's open alerts", async () => {
-    const { api, calls } = fakeApi([{ ok: true, data: analyses([PREV]) }, { ok: true, data: analyses([SHA, PREV]) }]);
+    const { api, calls } = fakeApi([[analysis(PREV, "js", 10), analysis(OLDER, "js", -100)], done]);
     const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api });
-    assert.equal(r.status, "ok");
+    assert.equal(r.status, "ok", r.message);
     assert.deepEqual(r.alerts, [{ number: 4, severity: "high", rule: "js/xss", path: undefined, url: "u" }]);
-    assert.equal(calls.filter((c) => c.includes("/analyses")).length, 2);
+    assert.equal(calls.filter((c) => c.includes("&page=1")).length, 2);
+  });
+
+  it("pages back until it finds an older analysis of the commit", async () => {
+    const filler = Array.from({ length: 150 }, (_, i) => analysis(NEXT, "js", 200 - i));
+    const { api, calls } = fakeApi([[...filler, ...done]]);
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 0, api });
+    assert.ok(calls.some((c) => c.includes("&page=2")));
+    // The ref has since moved on to NEXT, which only warns with waiting disabled.
+    assert.equal(r.status, "ok");
+    assert.match(r.message, /moved on to c{12}/);
+  });
+
+  it("fails closed when the ref moved past the commit before alerts were read", async () => {
+    const { api } = fakeApi([done, [analysis(NEXT, "js", 40), ...done]]);
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api });
+    assert.equal(r.status, "error");
+    assert.match(r.message, /moved on to c{12}/);
+  });
+
+  it("errors at once when the commit's analysis failed", async () => {
+    const { api } = fakeApi([[analysis(SHA, "js", 30, "out of memory"), analysis(PREV, "js", 10)]]);
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api });
+    assert.equal(r.status, "error");
+    assert.match(r.message, /out of memory/);
   });
 
   it("errors when the analysis does not arrive in time", async () => {
     let t = 0;
-    const { api } = fakeApi([{ ok: true, data: analyses([PREV]) }, { ok: true, data: analyses([PREV]) }]);
+    const { api } = fakeApi([[analysis(PREV, "js", 10), analysis(OLDER, "js", -100)]]);
     const r = await collectCodeScanning({ ...opts, waitMinutes: 1, api, now: () => (t += 60_000) });
     assert.equal(r.status, "error");
     assert.match(r.message, /did not finish analysing/);
   });
 
   it("reads the latest analysis with a warning when waiting is disabled", async () => {
-    const { api } = fakeApi([{ ok: true, data: analyses([PREV]) }]);
+    const { api } = fakeApi([[analysis(PREV, "js", 10), analysis(OLDER, "js", -100)]]);
     const r = await collectCodeScanning({ ...opts, waitMinutes: 0, api });
     assert.equal(r.status, "ok");
     assert.match(r.message, /waiting is disabled/);

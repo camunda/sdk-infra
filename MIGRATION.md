@@ -132,7 +132,7 @@ Inputs worth knowing:
 | `severity-threshold` | `high` | Block on alerts at or above `low`/`medium`/`high`/`critical`. Secret scanning alerts always block. Code scanning alerts without a security severity (quality rules) never block. |
 | `alert-types` | `code-scanning,dependabot,secret-scanning` | Use `code-scanning` until the `camunda-sdk-automation` App has read on Dependabot and secret scanning alerts. |
 | `on-missing-code-scanning` | `fail` | `fail`, `warn` or `pass` when the ref has no code scanning analyses. |
-| `code-scanning-wait-minutes` | `20` | Wait for the published commit's analysis (cap 45; `0` reads the latest analysis without waiting). Timing out blocks. |
+| `code-scanning-wait-minutes` | `20` | Wait for the published commit's analysis (cap 45). Timing out, a failed analysis, or the branch's alerts having moved on to another commit all block. `0` reads the latest analysis without waiting and only warns. |
 | `mode` | `enforce` | `report` turns findings and gate errors into warnings. |
 
 **Hotfix override.** Normally you fix the alert, or dismiss it in the Security
