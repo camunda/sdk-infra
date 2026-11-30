@@ -120,6 +120,11 @@ contents, issues and pull requests. Notably there is **no `actions` permission a
 all**, so an App-token step cannot trigger a workflow, re-run a job, or even read
 another repo's run history.
 
+Its credentials are in Vault at
+`secret/data/products/agentic-experience/github.com/apps/camunda/camunda-sdk-automation`,
+the path the SDK repos' Vault roles can read. `tests/vault-paths.test.mjs` fails on
+any other path, since a stale one only surfaces at runtime as a denied login.
+
 That is why `sdk-coverage-gap-dispatch.yml` reaches the detector with a
 `repository_dispatch` (`contents: write`) rather than a `workflow_dispatch`
 (`actions: write`). Before designing anything that drives Actions across repos,
