@@ -19,7 +19,7 @@
 #       with:
 #         language: go
 #         setup-commands: go -C tools/apicompat build -o "$RUNNER_TEMP/apicompat" .
-#         compare: '"$RUNNER_TEMP/apicompat" --compare'
+#         compare: 'f() { "$RUNNER_TEMP/apicompat" --baseline-dir "$1" --repo "$2"; }; f'
 
 name: SDK API compatibility
 
@@ -87,6 +87,10 @@ jobs:
     name: API compatibility
     runs-on: ${{ inputs.runs-on }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
+    # Every run step is bash; keep it so when runs-on picks a Windows runner.
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:

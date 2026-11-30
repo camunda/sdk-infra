@@ -40,7 +40,19 @@ case "$mode" in pr|release) ;; *) die "Unknown mode '${mode}' (expected pr or re
 
 glob="${pattern//\{major\}/$major}"
 tags=$(git -C "$repo" tag -l "$glob" --sort=-v:refname) || die "Cannot list tags in ${repo}."
-baseline=$(printf '%s\n' "$tags" | grep -Ev -e '[0-9]-' -e '^$' | head -n1 || true)
+# Judge prerelease on the version component only: strip the pattern's prefix (the part
+# before {major}, matched as a glob) so digits and hyphens in the prefix (c8-sdk-8.2.0)
+# do not make a stable release look like a prerelease.
+prefix="${pattern%%\{major\}*}"
+[ "$prefix" != "$pattern" ] || prefix=''
+baseline=''
+while IFS= read -r t; do
+  [ -n "$t" ] || continue
+  # shellcheck disable=SC2295 # prefix is intentionally a glob
+  v="${t#$prefix}"
+  case "$v" in *[0-9]-*) continue ;; esac
+  baseline="$t"; break
+done <<< "$tags"
 if [ -z "$baseline" ]; then
   echo "::notice::No ${major}.x release published yet; nothing to protect."
   echo "No ${major}.x release published yet; nothing to protect." >> "$summary"

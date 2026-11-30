@@ -108,6 +108,12 @@ test('custom tag pattern', () => {
   assert.match(r.summary, /last release sdk-8\.2\.0/);
 });
 
+test('digit-hyphen prefix in the tag pattern is not a prerelease', () => {
+  const r = run(fixture(['c8-sdk-8.2.0', 'c8-sdk-8.3.0-alpha.1']), { mode: 'release', pattern: 'c8-sdk-{major}.*' });
+  assert.equal(r.status, 0, r.stdout);
+  assert.match(r.summary, /last release c8-sdk-8\.2\.0/);
+});
+
 test('missing major is a setup error', () => {
   const r = run(fixture(['v8.1.0']), { major: '' });
   assert.equal(r.status, 2);

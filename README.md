@@ -291,7 +291,7 @@ jobs:
     with:
       language: go
       setup-commands: go -C tools/apicompat build -o "$RUNNER_TEMP/apicompat" .
-      compare: '"$RUNNER_TEMP/apicompat" --compare'
+      compare: 'f() { "$RUNNER_TEMP/apicompat" --baseline-dir "$1" --repo "$2"; }; f'
 ```
 
 - **`mode: pr`** (default) compares the PR with its base branch, so a PR answers only for its own
