@@ -96,14 +96,6 @@ jobs:
           fetch-tags: true
           persist-credentials: false
 
-      - name: Check out the base branch
-        if: inputs.mode == 'pr'
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          ref: ${{ github.event.pull_request.base.sha }}
-          path: .api-compat-base
-          persist-credentials: false
-
       - name: Check out shared sdk-infra helpers
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -113,7 +105,7 @@ jobs:
           persist-credentials: false
 
       - name: Exclude helper checkouts
-        run: printf '%s\n' '/.sdk-infra/' '/.api-compat-base/' >> .git/info/exclude
+        run: printf '%s\n' '/.sdk-infra/' >> .git/info/exclude
 
       - name: Set up toolchain
         if: inputs.language != ''
@@ -126,6 +118,20 @@ jobs:
         env:
           SETUP_COMMANDS: ${{ inputs.setup-commands }}
         run: bash -euo pipefail -c "$SETUP_COMMANDS"
+
+      # The compare command walks new-dir, so keep every helper tree out of it:
+      # the base branch goes to a worktree under RUNNER_TEMP (as release mode
+      # does for its baseline) and the sdk-infra checkout moves there too.
+      - name: Move helper trees out of the tree under test
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          mv .sdk-infra "$RUNNER_TEMP/sdk-infra"
+          if [ "$MODE" = pr ]; then
+            git worktree add --detach "$RUNNER_TEMP/api-compat-base" "$BASE_SHA"
+          fi
 
       - name: Check API compatibility
         env:
@@ -153,5 +159,5 @@ jobs:
           chmod +x "$wrapper"
           API_COMPAT_MAJOR="$major" API_COMPAT_APPROVED="$approved" \
           API_COMPAT_COMPARE="$wrapper" API_COMPAT_NEW_DIR="$PWD" \
-          API_COMPAT_OLD_DIR="$PWD/.api-compat-base" \
-            bash .sdk-infra/scripts/api-compat.sh
+          API_COMPAT_OLD_DIR="$RUNNER_TEMP/api-compat-base" \
+            bash "$RUNNER_TEMP/sdk-infra/scripts/api-compat.sh"
