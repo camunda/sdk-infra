@@ -1,0 +1,527 @@
+#!/usr/bin/env node
+// Decision logic for .github/workflows/sdk-security-gate.yml.
+//
+// Two subcommands, both configured through environment variables:
+//
+//   code-scanning  Wait for code scanning to analyse the commit being
+//                  published, then list the open alerts on the ref. Writes a
+//                  result object to $OUTPUT. Never exits non-zero for an API
+//                  failure; that is recorded in the result so `evaluate` can
+//                  apply the mode (report vs enforce) to it.
+//
+//   evaluate       Combine the per-type results, apply the threshold, mode
+//                  and override, write the run summary, and exit 1 when the
+//                  release must be blocked.
+//
+// A result object has the shape
+//   { status: "ok" | "missing" | "skipped" | "error", message?, alerts: [...] }
+// where `missing` means the feature has no data for the ref (for example code
+// scanning was never run on it) and `skipped` means the gate chose not to look.
+//
+// Zero dependencies: only Node built-ins and the `gh` CLI.
+
+import { spawnSync } from "node:child_process";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+
+export const ALERT_TYPES = ["code-scanning", "dependabot", "secret-scanning"];
+export const SEVERITIES = ["low", "medium", "high", "critical"];
+export const MODES = ["enforce", "report"];
+export const MISSING_POLICIES = ["fail", "warn", "pass"];
+export const MAX_OVERRIDE_DAYS = 30;
+// Stays under the gate job's fixed timeout-minutes; expressions cannot do
+// arithmetic, so the timeout cannot be derived from the input.
+export const MAX_WAIT_MINUTES = 45;
+
+const TYPE_LABELS = {
+  "code-scanning": "Code scanning",
+  dependabot: "Dependabot",
+  "secret-scanning": "Secret scanning",
+};
+
+export function normalizeRef(ref) {
+  const trimmed = (ref ?? "").trim();
+  if (!trimmed) return "";
+  return trimmed.startsWith("refs/") ? trimmed : `refs/heads/${trimmed}`;
+}
+
+/** Parses a comma/space/newline separated list. Returns { types, unknown }. */
+export function parseAlertTypes(value) {
+  const items = (value ?? "")
+    .split(/[\s,]+/)
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  const types = ALERT_TYPES.filter((t) => items.includes(t));
+  const unknown = items.filter((t) => !ALERT_TYPES.includes(t));
+  return { types, unknown };
+}
+
+function parseIsoDate(value) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
+  const date = new Date(`${value}T00:00:00Z`);
+  // Out-of-range parts such as month 13 give an Invalid Date, whose
+  // toISOString() throws.
+  if (Number.isNaN(date.getTime())) return null;
+  // Rejects calendar-invalid dates such as 2026-02-30, which Date rolls over.
+  return date.toISOString().slice(0, 10) === value ? date : null;
+}
+
+/**
+ * Validates the override pair. `today` is a YYYY-MM-DD string (UTC).
+ * Returns { active, configured, problem? }. An override is active only when
+ * both a reason and an expiry are given and the expiry is today or later but
+ * no more than MAX_OVERRIDE_DAYS ahead.
+ */
+export function checkOverride({ reason, expires, today }) {
+  const r = (reason ?? "").trim();
+  const e = (expires ?? "").trim();
+  if (!r && !e) return { active: false, configured: false };
+
+  const fail = (problem) => ({ active: false, configured: true, problem });
+  if (!r) return fail("SECURITY_GATE_OVERRIDE_EXPIRES is set but SECURITY_GATE_OVERRIDE_REASON is empty; the override needs a reason.");
+  if (!e) return fail("SECURITY_GATE_OVERRIDE_REASON is set but SECURITY_GATE_OVERRIDE_EXPIRES is empty; the override needs an expiry (YYYY-MM-DD).");
+
+  const expiry = parseIsoDate(e);
+  if (!expiry) return fail(`SECURITY_GATE_OVERRIDE_EXPIRES '${e}' is not a valid YYYY-MM-DD date.`);
+  const now = parseIsoDate(today);
+  const days = Math.round((expiry - now) / 86_400_000);
+  if (days < 0) return fail(`The security gate override expired on ${e}. Remove SECURITY_GATE_OVERRIDE_REASON and SECURITY_GATE_OVERRIDE_EXPIRES, or extend the expiry.`);
+  if (days > MAX_OVERRIDE_DAYS) return fail(`SECURITY_GATE_OVERRIDE_EXPIRES '${e}' is more than ${MAX_OVERRIDE_DAYS} days away; overrides are for short-lived hotfixes.`);
+
+  return { active: true, configured: true, reason: r, expires: e };
+}
+
+const analysisKey = (a) => `${a.tool?.name ?? "unknown"}|${a.category ?? ""}`;
+const createdAt = (a) => Date.parse(a.created_at);
+// No analysis of a commit can predate the commit; this allows for committer
+// clocks running ahead of GitHub's.
+const CLOCK_SKEW_MS = 60 * 60_000;
+
+/**
+ * Decides whether code scanning has analysed `sha` with every tool/category
+ * that analysed the baseline: the nearest of `ancestors` (SHAs of sha's
+ * history, newest first) with any analysis. Ancestry, not timing, picks it, so a newer
+ * commit whose scan happened to finish first cannot stand in for it. With no
+ * analysed ancestor, every category seen is required (fails closed).
+ * `analyses` comes from GET /code-scanning/analyses?ref=... (any order).
+ * Analyses with an `error` never count as coverage.
+ */
+export function analysisCoverage(analyses, sha, ancestors) {
+  const mine = analyses.filter((a) => a.commit_sha === sha);
+  const analysed = new Set(analyses.map((a) => a.commit_sha));
+  const baselineSha = ancestors.find((c) => c !== sha && analysed.has(c));
+
+  const present = new Set(mine.filter((a) => !a.error).map(analysisKey));
+  const failures = new Map();
+  for (const a of mine) {
+    if (a.error && !present.has(analysisKey(a))) failures.set(analysisKey(a), a.error);
+  }
+  const expected = new Set(
+    (baselineSha ? analyses.filter((a) => a.commit_sha === baselineSha) : analyses).map(analysisKey),
+  );
+  for (const k of [...present, ...failures.keys()]) expected.add(k);
+  const missing = [...expected].filter((k) => !present.has(k));
+  return {
+    hasAny: analyses.length > 0,
+    baselineSha,
+    present: [...present],
+    expected: [...expected],
+    missing,
+    failed: [...failures].map(([k, error]) => `${k}: ${error}`),
+    complete: present.size > 0 && missing.length === 0,
+  };
+}
+
+/**
+ * Whether a newest-first window of analyses provably holds everything needed.
+ * No analysis of a commit predates the commit, so a window reaching back past
+ * `notBefore` holds every analysis of `sha`, and one reaching back past the
+ * committer date of each ancestor up to the baseline holds all of the
+ * baseline's analyses and proves the nearer ancestors have none. `ancestors`
+ * is sha's history, newest first, as `{ sha, date }` (epoch ms).
+ */
+export function windowIsSufficient(analyses, sha, notBefore, ancestors) {
+  if (!analyses.length) return false;
+  const oldest = Math.min(...analyses.map(createdAt));
+  if (!(oldest < notBefore)) return false;
+  const analysed = new Set(analyses.map((a) => a.commit_sha));
+  const baseline = ancestors.findIndex((c) => analysed.has(c.sha));
+  if (baseline < 0) return false;
+  const bound = Math.min(...ancestors.slice(0, baseline + 1).map((c) => c.date)) - CLOCK_SKEW_MS;
+  // A missing date makes the bound NaN: keep paging, and fail closed at the cap.
+  return oldest < bound;
+}
+
+/**
+ * For each of `keys`, the newest successful analysis in `analyses`. Alerts
+ * listed by ref reflect exactly these. Returns the first key whose newest
+ * analysis is for another commit (`moved`), and the keys with no successful
+ * analysis in the window (`unresolved`).
+ */
+export function movedPast(analyses, sha, keys) {
+  const newest = new Map();
+  for (const a of analyses) {
+    if (a.error) continue;
+    const k = analysisKey(a);
+    if (!newest.has(k) || createdAt(a) > createdAt(newest.get(k))) newest.set(k, a);
+  }
+  const unresolved = keys.filter((k) => !newest.has(k));
+  const moved = keys.map((k) => newest.get(k)).find((a) => a && a.commit_sha !== sha)?.commit_sha ?? null;
+  return { moved, unresolved };
+}
+
+function severityRank(severity) {
+  return SEVERITIES.indexOf((severity ?? "").toLowerCase());
+}
+
+/** Splits a type's alerts into those at/above the threshold and the rest. */
+export function classifyAlerts(type, alerts, threshold) {
+  // Secret scanning alerts have no severity: every open one is a leaked credential.
+  if (type === "secret-scanning") return { blocking: alerts, below: [], unrated: [] };
+  const min = severityRank(threshold);
+  const blocking = [];
+  const below = [];
+  const unrated = [];
+  for (const alert of alerts) {
+    const rank = severityRank(alert.severity);
+    // Code scanning quality rules carry no security severity; they never block.
+    if (rank < 0) unrated.push(alert);
+    else if (rank >= min) blocking.push(alert);
+    else below.push(alert);
+  }
+  return { blocking, below, unrated };
+}
+
+function describeAlert(type, alert) {
+  if (type === "code-scanning") return [alert.rule, alert.path].filter(Boolean).join(" in ");
+  if (type === "dependabot") {
+    const pkg = [alert.ecosystem, alert.package].filter(Boolean).join(":");
+    return [pkg, alert.ghsa, alert.manifest && `(${alert.manifest})`].filter(Boolean).join(" ");
+  }
+  return alert.secretType ?? "secret";
+}
+
+const cell = (s) => String(s ?? "").replaceAll("|", "\\|").replaceAll("\n", " ");
+
+/**
+ * Applies the gate's policy. `config` holds the workflow inputs; `results`
+ * maps each alert type to a result object (or undefined when it never
+ * arrived). Returns { blocked, outcome, errors, warnings, blocking, summary }.
+ */
+export function evaluate(config, results) {
+  const errors = [];
+  const warnings = [];
+  const rows = [];
+  const blocking = [];
+
+  const mode = (config.mode ?? "").trim().toLowerCase();
+  if (!MODES.includes(mode)) errors.push(`Unknown mode '${config.mode}'; expected one of ${MODES.join(", ")}.`);
+  const threshold = (config.threshold ?? "").trim().toLowerCase();
+  if (!SEVERITIES.includes(threshold)) errors.push(`Unknown severity-threshold '${config.threshold}'; expected one of ${SEVERITIES.join(", ")}.`);
+  const onMissing = (config.onMissingCodeScanning ?? "").trim().toLowerCase();
+  if (!MISSING_POLICIES.includes(onMissing)) errors.push(`Unknown on-missing-code-scanning '${config.onMissingCodeScanning}'; expected one of ${MISSING_POLICIES.join(", ")}.`);
+
+  const { types, unknown } = parseAlertTypes(config.alertTypes);
+  if (unknown.length) errors.push(`Unknown alert-types: ${unknown.join(", ")}. Expected any of ${ALERT_TYPES.join(", ")}.`);
+  if (!types.length) errors.push("alert-types selects no alert types, so the gate would check nothing.");
+
+  const override = checkOverride({ reason: config.overrideReason, expires: config.overrideExpires, today: config.today });
+  if (override.problem) warnings.push(`Override ignored: ${override.problem}`);
+
+  for (const type of types) {
+    const label = TYPE_LABELS[type];
+    const result = results[type];
+    if (!result) {
+      errors.push(`${label}: no result was collected, so its alerts could not be checked.`);
+      rows.push([label, "error: no result"]);
+      continue;
+    }
+    if (result.message && result.status === "ok") warnings.push(`${label}: ${result.message}`);
+    if (result.status === "error") {
+      errors.push(`${label}: ${result.message ?? "failed to read alerts"}`);
+      rows.push([label, "error"]);
+      continue;
+    }
+    if (result.status === "skipped") {
+      warnings.push(`${label}: ${result.message ?? "skipped"}`);
+      rows.push([label, "skipped"]);
+      continue;
+    }
+    if (result.status === "missing") {
+      const msg = `${label}: ${result.message ?? "no data for this ref"}`;
+      if (type === "code-scanning" && onMissing === "pass") rows.push([label, "not enabled (allowed)"]);
+      else if (type === "code-scanning" && onMissing === "warn") {
+        warnings.push(msg);
+        rows.push([label, "not enabled (warning)"]);
+      } else {
+        errors.push(msg);
+        rows.push([label, "not enabled"]);
+      }
+      continue;
+    }
+    const split = classifyAlerts(type, result.alerts ?? [], threshold || "high");
+    for (const alert of split.blocking) blocking.push({ type, ...alert });
+    const parts = [`${split.blocking.length} blocking`];
+    if (type !== "secret-scanning") parts.push(`${split.below.length} below threshold`);
+    if (split.unrated.length) parts.push(`${split.unrated.length} without a security severity`);
+    rows.push([label, parts.join(", ")]);
+  }
+
+  const problems = blocking.length > 0 || errors.length > 0;
+  let outcome;
+  let blocked = false;
+  if (!problems) outcome = "passed";
+  else if (override.active) outcome = "passed under override";
+  else if (mode === "report") outcome = "passed in report mode";
+  else {
+    outcome = "blocked";
+    blocked = true;
+  }
+
+  if (override.active && !problems) {
+    warnings.push(`An override is set (expires ${override.expires}) but nothing needed it. Remove SECURITY_GATE_OVERRIDE_REASON and SECURITY_GATE_OVERRIDE_EXPIRES.`);
+  }
+
+  const lines = [];
+  lines.push(`## Security gate: ${outcome}`);
+  lines.push("");
+  lines.push(`Ref \`${config.ref}\` at \`${(config.sha ?? "").slice(0, 12)}\`. Threshold: **${threshold}** and above. Mode: **${mode}**.`);
+  lines.push("");
+  if (override.active && problems) {
+    lines.push(`> [!WARNING]`);
+    lines.push(`> Released under override until ${override.expires}: ${cell(override.reason)}`);
+    lines.push("");
+  } else if (blocked) {
+    lines.push(`> [!CAUTION]`);
+    lines.push(`> This release is blocked. Fix or dismiss the alerts below, or set the \`SECURITY_GATE_OVERRIDE_REASON\` and \`SECURITY_GATE_OVERRIDE_EXPIRES\` repo variables for a hotfix.`);
+    lines.push("");
+  }
+  lines.push("| Check | Result |", "| --- | --- |");
+  for (const [label, text] of rows) lines.push(`| ${label} | ${cell(text)} |`);
+  lines.push("");
+  if (blocking.length) {
+    lines.push("### Blocking alerts", "", "| Type | Alert | Severity | Detail |", "| --- | --- | --- | --- |");
+    for (const a of blocking) {
+      const link = a.url ? `[#${a.number}](${a.url})` : `#${a.number}`;
+      lines.push(`| ${TYPE_LABELS[a.type]} | ${link} | ${cell(a.severity ?? "n/a")} | ${cell(describeAlert(a.type, a))} |`);
+    }
+    lines.push("");
+  }
+  if (errors.length) {
+    lines.push("### Errors", "", ...errors.map((e) => `- ${e}`), "");
+  }
+  if (warnings.length) {
+    lines.push("### Warnings", "", ...warnings.map((w) => `- ${w}`), "");
+  }
+
+  return { blocked, outcome, errors, warnings, blocking, summary: lines.join("\n") };
+}
+
+// --- gh API helpers -------------------------------------------------------
+
+function gh(args) {
+  const r = spawnSync("gh", ["api", ...args], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+  if (r.status === 0) return { ok: true, data: JSON.parse(r.stdout || "null") };
+  const status = Number(/HTTP (\d{3})/.exec(r.stderr ?? "")?.[1]) || null;
+  let message = (r.stderr ?? "").trim() || r.error?.message || "gh api failed";
+  try {
+    message = JSON.parse(r.stdout).message || message;
+  } catch {
+    // The body was not JSON; keep stderr.
+  }
+  return { ok: false, status, message };
+}
+
+/** Code scanning has nothing for this ref, as opposed to a real failure. */
+function isMissing(res) {
+  return (
+    res.status === 404 ||
+    (res.status === 403 && /not enabled|advanced security/i.test(res.message))
+  );
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+export const MAX_ANALYSIS_PAGES = 10;
+
+const ANALYSES_ORDER = "sort=created&direction=desc&per_page=100";
+
+/**
+ * Pages newest-first through the ref's analyses until `enough(all)` holds or
+ * the pages run out. `truncated` means the page cap was hit first.
+ */
+function fetchAnalyses(api, repo, query, enough) {
+  const all = [];
+  for (let page = 1; page <= MAX_ANALYSIS_PAGES; page++) {
+    const res = api([`repos/${repo}/code-scanning/analyses?${query}&${ANALYSES_ORDER}&page=${page}`]);
+    if (!res.ok) return res;
+    const items = res.data ?? [];
+    all.push(...items);
+    if (items.length < 100 || enough(all)) return { ok: true, data: all };
+  }
+  return { ok: true, data: all, truncated: true };
+}
+
+export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSeconds, api = gh, wait = sleep, now = Date.now }) {
+  const tagHint = ref.startsWith("refs/tags/")
+    ? " Code scanning does not analyse tags; set the gate's `ref` input to the branch the tag was cut from."
+    : "";
+  const fail = (message) => ({ status: "error", message, alerts: [] });
+  const deadline = now() + waitMinutes * 60_000;
+  const query = `ref=${encodeURIComponent(ref)}`;
+
+  // The commit's history, newest first: its ancestors pick the baseline, and
+  // its date bounds how far back to page (no analysis of it can be older).
+  const history = api([`repos/${repo}/commits?sha=${sha}&per_page=100`]);
+  if (!history.ok) return fail(`reading the history of ${sha} failed: ${history.message}`);
+  const commits = history.data ?? [];
+  if (commits[0]?.sha !== sha) return fail(`could not read commit ${sha}.`);
+  const ancestors = commits.slice(1).map((c) => ({ sha: c.sha, date: Date.parse(c.commit?.committer?.date) }));
+  const ancestorShas = ancestors.map((c) => c.sha);
+  const committed = Date.parse(commits[0].commit?.committer?.date);
+  const notBefore = Number.isFinite(committed) ? committed - CLOCK_SKEW_MS : -Infinity;
+
+  let coverage;
+  for (;;) {
+    const res = fetchAnalyses(api, repo, query, (all) => windowIsSufficient(all, sha, notBefore, ancestors));
+    if (!res.ok) {
+      if (isMissing(res)) return { status: "missing", message: `no code scanning analyses for ${ref} (${res.message}).${tagHint}`, alerts: [] };
+      return fail(`listing analyses failed: ${res.message}`);
+    }
+    coverage = analysisCoverage(res.data, sha, ancestorShas);
+    if (!coverage.hasAny) return { status: "missing", message: `no code scanning analyses for ${ref}.${tagHint}`, alerts: [] };
+    if (coverage.failed.length) {
+      return fail(`code scanning failed to analyse ${sha} (${coverage.failed.join("; ")}). Re-run the analysis, then re-run this release.`);
+    }
+    // Coverage computed from a window that hit the page cap is unproven.
+    if (res.truncated) {
+      return fail(`the latest ${MAX_ANALYSIS_PAGES * 100} code scanning analyses of ${ref} do not reach back far enough to prove which categories must analyse ${sha}, so its alerts cannot be checked.`);
+    }
+    if (coverage.complete) break;
+    if (now() >= deadline) break;
+    console.log(`Waiting for code scanning to analyse ${sha.slice(0, 12)}; outstanding: ${coverage.missing.join(", ")}`);
+    await wait(pollSeconds * 1000);
+  }
+
+  let message;
+  if (!coverage.complete) {
+    const outstanding = coverage.missing.join(", ");
+    if (waitMinutes > 0) {
+      return fail(`code scanning did not finish analysing ${sha} within ${waitMinutes} minutes (outstanding: ${outstanding}), so its alerts would be stale.`);
+    }
+    message = `waiting is disabled and ${sha.slice(0, 12)} has not been analysed by ${outstanding}; alerts reflect the latest analysis of ${ref}.`;
+  }
+
+  const res = api(["--paginate", "--slurp", `repos/${repo}/code-scanning/alerts?${query}&state=open&per_page=100`]);
+  if (!res.ok) {
+    if (isMissing(res)) return { status: "missing", message: `no code scanning alerts for ${ref} (${res.message}).${tagHint}`, alerts: [] };
+    return fail(`listing alerts failed: ${res.message}`);
+  }
+  const alerts = (res.data ?? []).flat().map((a) => ({
+    number: a.number,
+    severity: a.rule?.security_severity_level ?? null,
+    rule: a.rule?.id ?? a.rule?.name,
+    path: a.most_recent_instance?.location?.path,
+    url: a.html_url,
+  }));
+
+  // Alerts listed by ref describe the newest analysis of each category. Checked
+  // after listing, so a push that lands during collection is caught too.
+  if (coverage.complete) {
+    const after = fetchAnalyses(api, repo, query, (all) => !movedPast(all, sha, coverage.present).unresolved.length);
+    if (!after.ok) return fail(`re-reading analyses failed: ${after.message}`);
+    const { moved, unresolved } = movedPast(after.data, sha, coverage.present);
+    if (unresolved.length) {
+      return fail(`could not establish the latest analysis of ${ref} for ${unresolved.join(", ")}, so its alerts may describe another commit.`);
+    }
+    if (moved) {
+      const text = `${ref} has moved on to ${moved.slice(0, 12)}, so its open alerts describe that commit rather than ${sha.slice(0, 12)}.`;
+      if (waitMinutes > 0) return fail(`${text} Re-run the release from the latest commit, or use the override.`);
+      message = text;
+    }
+  }
+  return { status: "ok", ...(message ? { message } : {}), alerts };
+}
+
+// --- CLI ------------------------------------------------------------------
+
+function readResult(label, { file, json }) {
+  try {
+    if (file) return existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : undefined;
+    return json ? JSON.parse(json) : undefined;
+  } catch (err) {
+    return { status: "error", message: `could not parse the ${label} result: ${err.message}`, alerts: [] };
+  }
+}
+
+async function main(command) {
+  const env = process.env;
+  if (command === "code-scanning") {
+    const requested = Number(env.WAIT_MINUTES ?? 0);
+    if (!Number.isFinite(requested) || requested < 0) {
+      writeFileSync(env.OUTPUT, JSON.stringify({ status: "error", message: `code-scanning-wait-minutes '${env.WAIT_MINUTES}' is not a non-negative number.`, alerts: [] }));
+      return 0;
+    }
+    if (requested > MAX_WAIT_MINUTES) console.log(`::warning::code-scanning-wait-minutes ${requested} is capped at ${MAX_WAIT_MINUTES}.`);
+    const result = await collectCodeScanning({
+      repo: env.REPO,
+      ref: normalizeRef(env.REF),
+      sha: env.SHA,
+      waitMinutes: Math.min(requested, MAX_WAIT_MINUTES),
+      pollSeconds: Number(env.POLL_SECONDS ?? 30),
+    });
+    writeFileSync(env.OUTPUT, JSON.stringify(result));
+    console.log(`Code scanning: ${result.status}${result.message ? ` - ${result.message}` : ""} (${result.alerts.length} open alerts)`);
+    return 0;
+  }
+
+  if (command === "evaluate") {
+    const results = {
+      "code-scanning": readResult("code scanning", { file: env.CODE_SCANNING_FILE }),
+      dependabot: readResult("Dependabot", { json: env.DEPENDABOT_RESULT }),
+      "secret-scanning": readResult("secret scanning", { json: env.SECRET_SCANNING_RESULT }),
+    };
+    // The collect job failed outright (for example the runner died) rather
+    // than recording an error, so its types have no trustworthy result.
+    if (env.COLLECT_RESULT && !["success", "skipped"].includes(env.COLLECT_RESULT)) {
+      for (const type of ["dependabot", "secret-scanning"]) {
+        results[type] ??= { status: "error", message: `the collect job finished with '${env.COLLECT_RESULT}'.`, alerts: [] };
+      }
+    }
+    const verdict = evaluate(
+      {
+        mode: env.MODE,
+        threshold: env.THRESHOLD,
+        alertTypes: env.ALERT_TYPES,
+        onMissingCodeScanning: env.ON_MISSING_CODE_SCANNING,
+        overrideReason: env.OVERRIDE_REASON,
+        overrideExpires: env.OVERRIDE_EXPIRES,
+        ref: normalizeRef(env.REF),
+        sha: env.SHA,
+        today: new Date().toISOString().slice(0, 10),
+      },
+      results,
+    );
+    if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, `${verdict.summary}\n`);
+    console.log(verdict.summary);
+    const level = verdict.blocked ? "error" : "warning";
+    for (const e of verdict.errors) console.log(`::${level}::${e}`);
+    for (const a of verdict.blocking) console.log(`::${level}::${TYPE_LABELS[a.type]} alert #${a.number} (${a.severity ?? "secret"}): ${describeAlert(a.type, a)} ${a.url ?? ""}`);
+    for (const w of verdict.warnings) console.log(`::warning::${w}`);
+    console.log(`Security gate ${verdict.outcome}.`);
+    return verdict.blocked ? 1 : 0;
+  }
+
+  console.error("usage: security-gate.mjs <code-scanning|evaluate>");
+  return 2;
+}
+
+if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
+  main(process.argv[2]).then(
+    (code) => process.exit(code),
+    (err) => {
+      console.error(err);
+      process.exit(1);
+    },
+  );
+}
