@@ -154,8 +154,12 @@ publish job `needs`. The points below are deliberate:
   baseline: its nearest ancestor with any analysis. Ancestry, not scan
   timing, picks it, because scans of neighbouring commits finish in any
   order; with no analysed ancestor every category seen is required.
-  It pages through the ref's analyses as far as needed (up to 1,000); the API
-  ignores its `sha` filter. An analysis that reports an error never counts:
+  It pages through the ref's analyses (up to 1,000; the API ignores its `sha`
+  filter) until the window provably holds everything needed: no analysis of
+  a commit can predate the commit, so it reaches back past the committer
+  dates of the published commit and of every ancestor up to the baseline
+  (less an hour for clock skew). If the page cap stops it first, it fails
+  closed. An analysis that reports an error never counts:
   the gate fails at once. Tags are never analysed, so tag- and
   release-triggered callers pass `ref: refs/heads/<branch>`.
 - **Alerts must describe the published commit.** Alerts listed by ref reflect

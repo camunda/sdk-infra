@@ -207,20 +207,22 @@ describe("evaluate", () => {
 
 describe("collectCodeScanning", () => {
   const alertsPage = [[{ number: 4, rule: { id: "js/xss", security_severity_level: "high" }, html_url: "u" }]];
-  const committed = new Date(T0 + 20 * 60_000).toISOString();
+  const at = (minutes) => ({ committer: { date: new Date(T0 + minutes * 60_000).toISOString() } });
+  // Committer dates (minutes after T0) for SHA and its history.
+  const DATES = { [SHA]: 20, [PREV]: 0, [OLDER]: -200 };
 
   /**
    * `polls` is one list of analyses (newest first) per poll; a poll's list is
    * served 100 per page. The last entry is reused for the re-check made after
    * listing alerts.
    */
-  function fakeApi(polls) {
+  function fakeApi(polls, dates = DATES) {
     const calls = [];
     let poll = -1;
     const api = (args) => {
       const path = args.at(-1);
       calls.push(path);
-      if (path.includes("/commits?")) return { ok: true, data: [{ sha: SHA, commit: { committer: { date: committed } } }, ...HISTORY.map((sha) => ({ sha }))] };
+      if (path.includes("/commits?")) return { ok: true, data: [SHA, ...HISTORY].map((sha) => ({ sha, commit: at(dates[sha]) })) };
       if (path.includes("/alerts")) return { ok: true, data: alertsPage };
       const page = Number(/[?&]page=(\d+)/.exec(path)?.[1] ?? 1);
       if (page === 1) poll = Math.min(poll + 1, polls.length - 1);
@@ -250,6 +252,26 @@ describe("collectCodeScanning", () => {
     // The ref has since moved on to NEXT, which only warns with waiting disabled.
     assert.equal(r.status, "ok");
     assert.match(r.message, /moved on to c{12}/);
+  });
+
+  it("pages back past the baseline's commit date to see all of its categories", async () => {
+    // A rerun of the baseline's js scan is far newer than its actions scan,
+    // which only appears on page 2.
+    const filler = Array.from({ length: 98 }, (_, i) => analysis("e".repeat(40), "js", 189 - 2 * i));
+    const page1 = [analysis(SHA, "js", 200), analysis(PREV, "js", 190), ...filler];
+    const page2 = [analysis(PREV, "actions", -100), analysis(PREV, "js", -110)];
+    const { api, calls } = fakeApi([[...page1, ...page2]], { ...DATES, [SHA]: 100, [PREV]: -300 });
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 0, api });
+    assert.ok(calls.some((c) => c.includes("&page=2")));
+    assert.match(r.message, /has not been analysed by CodeQL\|actions/);
+  });
+
+  it("fails closed when the page cap stops it proving which categories are required", async () => {
+    const flood = Array.from({ length: 1000 }, (_, i) => analysis(NEXT, "js", 5000 - i));
+    const { api } = fakeApi([[analysis(SHA, "js", 6000), ...flood]]);
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api });
+    assert.equal(r.status, "error");
+    assert.match(r.message, /do not reach back far enough/);
   });
 
   it("fails closed when the ref moved past the commit before alerts were read", async () => {

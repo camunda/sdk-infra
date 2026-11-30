@@ -93,14 +93,14 @@ export function checkOverride({ reason, expires, today }) {
 
 const analysisKey = (a) => `${a.tool?.name ?? "unknown"}|${a.category ?? ""}`;
 const createdAt = (a) => Date.parse(a.created_at);
-// How far past the baseline commit's newest analysis the fetched window must
-// reach before its set of tools/categories is taken as complete.
-const BASELINE_WINDOW_MS = 60 * 60_000;
+// No analysis of a commit can predate the commit; this allows for committer
+// clocks running ahead of GitHub's.
+const CLOCK_SKEW_MS = 60 * 60_000;
 
 /**
  * Decides whether code scanning has analysed `sha` with every tool/category
- * that analysed the baseline: the nearest of `ancestors` (sha's history,
- * newest first) with any analysis. Ancestry, not timing, picks it, so a newer
+ * that analysed the baseline: the nearest of `ancestors` (SHAs of sha's
+ * history, newest first) with any analysis. Ancestry, not timing, picks it, so a newer
  * commit whose scan happened to finish first cannot stand in for it. With no
  * analysed ancestor, every category seen is required (fails closed).
  * `analyses` comes from GET /code-scanning/analyses?ref=... (any order).
@@ -133,20 +133,23 @@ export function analysisCoverage(analyses, sha, ancestors) {
 }
 
 /**
- * Whether a newest-first window of analyses reaches back far enough: past
- * `notBefore` (no analysis of `sha` can be older) and past the baseline
- * commit's analyses, so its tool/category set is complete.
+ * Whether a newest-first window of analyses provably holds everything needed.
+ * No analysis of a commit predates the commit, so a window reaching back past
+ * `notBefore` holds every analysis of `sha`, and one reaching back past the
+ * committer date of each ancestor up to the baseline holds all of the
+ * baseline's analyses and proves the nearer ancestors have none. `ancestors`
+ * is sha's history, newest first, as `{ sha, date }` (epoch ms).
  */
 export function windowIsSufficient(analyses, sha, notBefore, ancestors) {
   if (!analyses.length) return false;
   const oldest = Math.min(...analyses.map(createdAt));
-  if (oldest >= notBefore) return false;
-  const { baselineSha } = analysisCoverage(analyses, sha, ancestors);
-  if (!baselineSha) return false;
-  const baselineNewest = Math.max(
-    ...analyses.filter((a) => a.commit_sha === baselineSha).map(createdAt),
-  );
-  return oldest < baselineNewest - BASELINE_WINDOW_MS;
+  if (!(oldest < notBefore)) return false;
+  const analysed = new Set(analyses.map((a) => a.commit_sha));
+  const baseline = ancestors.findIndex((c) => analysed.has(c.sha));
+  if (baseline < 0) return false;
+  const bound = Math.min(...ancestors.slice(0, baseline + 1).map((c) => c.date)) - CLOCK_SKEW_MS;
+  // A missing date makes the bound NaN: keep paging, and fail closed at the cap.
+  return oldest < bound;
 }
 
 /**
@@ -373,9 +376,10 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
   if (!history.ok) return fail(`reading the history of ${sha} failed: ${history.message}`);
   const commits = history.data ?? [];
   if (commits[0]?.sha !== sha) return fail(`could not read commit ${sha}.`);
-  const ancestors = commits.slice(1).map((c) => c.sha);
+  const ancestors = commits.slice(1).map((c) => ({ sha: c.sha, date: Date.parse(c.commit?.committer?.date) }));
+  const ancestorShas = ancestors.map((c) => c.sha);
   const committed = Date.parse(commits[0].commit?.committer?.date);
-  const notBefore = Number.isFinite(committed) ? committed - BASELINE_WINDOW_MS : -Infinity;
+  const notBefore = Number.isFinite(committed) ? committed - CLOCK_SKEW_MS : -Infinity;
 
   let coverage;
   for (;;) {
@@ -384,15 +388,16 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
       if (isMissing(res)) return { status: "missing", message: `no code scanning analyses for ${ref} (${res.message}).${tagHint}`, alerts: [] };
       return fail(`listing analyses failed: ${res.message}`);
     }
-    coverage = analysisCoverage(res.data, sha, ancestors);
+    coverage = analysisCoverage(res.data, sha, ancestorShas);
     if (!coverage.hasAny) return { status: "missing", message: `no code scanning analyses for ${ref}.${tagHint}`, alerts: [] };
     if (coverage.failed.length) {
       return fail(`code scanning failed to analyse ${sha} (${coverage.failed.join("; ")}). Re-run the analysis, then re-run this release.`);
     }
-    if (coverage.complete) break;
-    if (res.truncated && !coverage.present.length) {
-      return fail(`${sha} is not among the latest ${MAX_ANALYSIS_PAGES * 100} code scanning analyses of ${ref}, so its alerts cannot be checked.`);
+    // Coverage computed from a window that hit the page cap is unproven.
+    if (res.truncated) {
+      return fail(`the latest ${MAX_ANALYSIS_PAGES * 100} code scanning analyses of ${ref} do not reach back far enough to prove which categories must analyse ${sha}, so its alerts cannot be checked.`);
     }
+    if (coverage.complete) break;
     if (now() >= deadline) break;
     console.log(`Waiting for code scanning to analyse ${sha.slice(0, 12)}; outstanding: ${coverage.missing.join(", ")}`);
     await wait(pollSeconds * 1000);
