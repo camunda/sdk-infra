@@ -1,0 +1,75 @@
+# Self-test of the reusable sdk-api-compat.yml in PR mode with a real comparator.
+#
+# ci.yml covers release mode with fake compare commands. This covers what only a
+# real pull_request run can show:
+#   - PR-mode base checkout: the base commit is checked out outside the tree under
+#     test, and the tree under test is the commit the workflow checked out;
+#   - label re-evaluation: adding or removing api-break-approved re-runs the check
+#     (labeled/unlabeled), and the policy sees the label as it now stands;
+#   - a real SDK comparator: the JS SDK's scripts/api-compat.ts, pinned below, judges
+#     the fixtures in tests/fixtures/api-compat/js.
+# The assertions live in .github/scripts/api-compat-selftest-compare.sh.
+#
+# To exercise the label path on a PR that changes the API-compat workflow: add the
+# api-break-approved label (the breaking case then passes through the policy's
+# approval path, with a warning), then remove it (the breaking case asserts the
+# comparator still reports the breaks and that the policy no longer sees approval).
+
+name: sdk-api-compat self-test
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+    paths:
+      - .github/workflows/sdk-api-compat.yml
+      - .github/workflows/sdk-api-compat-selftest.yml
+      - .github/scripts/api-compat-selftest-compare.sh
+      - scripts/api-compat.sh
+      - actions/setup-sdk-toolchain/**
+      - tests/fixtures/api-compat/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sdk-api-compat-selftest-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  compatible:
+    name: PR mode, JS comparator (compatible)
+    uses: ./.github/workflows/sdk-api-compat.yml
+    with:
+      mode: pr
+      # sdk-infra PRs target main, not stable/N; its 1.x releases are the baseline.
+      major: '1'
+      # Pinned camunda/orchestration-cluster-api-js commit that ships scripts/api-compat.ts.
+      # Bump deliberately to track changes to the JS SDK's comparator.
+      setup-commands: |
+        git init -q "$RUNNER_TEMP/js-sdk"
+        git -C "$RUNNER_TEMP/js-sdk" fetch -q --depth 1 https://github.com/camunda/orchestration-cluster-api-js.git 94c079b350636488ef8b86227df893492e64218d
+        git -C "$RUNNER_TEMP/js-sdk" checkout -q FETCH_HEAD
+        npm --prefix "$RUNNER_TEMP/js-sdk" ci --ignore-scripts --no-audit --no-fund
+      compare: >-
+        bash "$GITHUB_WORKSPACE/.github/scripts/api-compat-selftest-compare.sh"
+        ${{ github.event.pull_request.base.sha }} ${{ github.sha }} compatible
+        ${{ contains(github.event.pull_request.labels.*.name, 'api-break-approved') }}
+      sdk-infra-ref: ${{ github.event.pull_request.head.sha }}
+
+  breaking:
+    name: PR mode, JS comparator (breaking)
+    uses: ./.github/workflows/sdk-api-compat.yml
+    with:
+      mode: pr
+      major: '1'
+      setup-commands: |
+        git init -q "$RUNNER_TEMP/js-sdk"
+        git -C "$RUNNER_TEMP/js-sdk" fetch -q --depth 1 https://github.com/camunda/orchestration-cluster-api-js.git 94c079b350636488ef8b86227df893492e64218d
+        git -C "$RUNNER_TEMP/js-sdk" checkout -q FETCH_HEAD
+        npm --prefix "$RUNNER_TEMP/js-sdk" ci --ignore-scripts --no-audit --no-fund
+      compare: >-
+        bash "$GITHUB_WORKSPACE/.github/scripts/api-compat-selftest-compare.sh"
+        ${{ github.event.pull_request.base.sha }} ${{ github.sha }} breaking
+        ${{ contains(github.event.pull_request.labels.*.name, 'api-break-approved') }}
+      sdk-infra-ref: ${{ github.event.pull_request.head.sha }}
