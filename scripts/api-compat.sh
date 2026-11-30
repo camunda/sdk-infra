@@ -31,7 +31,6 @@ pattern="${API_COMPAT_TAG_PATTERN:-}"
 repo="${API_COMPAT_REPO:-$new_dir}"
 approved="${API_COMPAT_APPROVED:-false}"
 summary="${GITHUB_STEP_SUMMARY:-/dev/null}"
-tmp="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
 
 die() { echo "::error::$*"; exit 2; }
 
@@ -48,20 +47,25 @@ if [ -z "$baseline" ]; then
   exit 0
 fi
 
+# Private per-run scratch directory: concurrent runs never share or clobber paths.
+tmp=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/api-compat.XXXXXX") || die "Cannot create a temporary directory."
+cleanup() {
+  if [ "$mode" = release ]; then git -C "$repo" worktree remove --force "$tmp/baseline" >/dev/null 2>&1; fi
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
+
 if [ "$mode" = release ]; then
-  old_dir="${tmp}/api-compat-baseline"
-  rm -rf "$old_dir"
+  old_dir="${tmp}/baseline"
   git -C "$repo" worktree add --detach "$old_dir" "$baseline" >/dev/null 2>&1 \
     || die "Cannot check out baseline ${baseline}."
-  # shellcheck disable=SC2064
-  trap "git -C '$repo' worktree remove --force '$old_dir' >/dev/null 2>&1" EXIT
   against="last release ${baseline}"
 else
   [ -n "$old_dir" ] && [ -d "$old_dir" ] || die "API_COMPAT_OLD_DIR (base branch checkout) is missing."
   against="base branch"
 fi
 
-out="${tmp}/api-compat.txt"
+out="${tmp}/report.txt"
 rc=0
 # Intentionally word-split: the compare command may carry arguments.
 # shellcheck disable=SC2086

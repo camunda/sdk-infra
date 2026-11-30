@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync, chmodSync, readFileSync, mkdirSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, chmodSync, readFileSync, mkdirSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -93,7 +93,12 @@ test('release mode: compares with the latest published release of the major', ()
   const f = fixture(['v8.1.0', 'v8.10.0', 'v8.11.0-alpha.1', 'v9.0.0']);
   const r = run(f, { mode: 'release' });
   assert.equal(r.status, 0, r.stdout);
-  assert.equal(r.log.trim(), `compare ${join(f.dir, 'api-compat-baseline')} ${f.repo}`);
+  const m = r.log.trim().match(/^compare (\S+) (\S+)$/);
+  assert.ok(m, r.log);
+  assert.match(m[1], /\/api-compat\.[^/]+\/baseline$/);
+  assert.ok(m[1].startsWith(f.dir), m[1]);
+  assert.equal(m[2], f.repo);
+  assert.equal(readdirSync(f.dir).filter((n) => n.startsWith('api-compat.')).length, 0, 'scratch dir removed');
   assert.match(r.summary, /against last release v8\.10\.0/);
 });
 

@@ -155,7 +155,10 @@ jobs:
           if [ "$API_COMPAT_LABEL" = true ] || [ "$API_COMPAT_FORCE_APPROVED" = true ]; then approved=true; fi
           # The wrapper lets the compare command use shell syntax and $RUNNER_TEMP.
           wrapper="$RUNNER_TEMP/api-compat-compare.sh"
-          printf '#!/usr/bin/env bash\n%s "$@"\n' "$API_COMPAT_COMPARE_CMD" > "$wrapper"
+          # Strip trailing newlines so a YAML `compare: |` block keeps "$@" on the command line.
+          cmd="$API_COMPAT_COMPARE_CMD"
+          while [ "${cmd%$'\n'}" != "$cmd" ]; do cmd="${cmd%$'\n'}"; done
+          printf '#!/usr/bin/env bash\n%s "$@"\n' "$cmd" > "$wrapper"
           chmod +x "$wrapper"
           API_COMPAT_MAJOR="$major" API_COMPAT_APPROVED="$approved" \
           API_COMPAT_COMPARE="$wrapper" API_COMPAT_NEW_DIR="$PWD" \
