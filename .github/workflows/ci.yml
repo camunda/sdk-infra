@@ -95,6 +95,7 @@ jobs:
   # End-to-end fixture callers of the reusable API-compat workflow with a fake compare
   # command. Cases that must fail (unapproved break, tool error) would turn CI red, so
   # they are covered by tests/api-compat.test.mjs against the same script.
+  # PR mode, label re-evaluation and a real (JS SDK) comparator: sdk-api-compat-selftest.yml.
   api-compat-pass:
     name: sdk-api-compat (pass)
     uses: ./.github/workflows/sdk-api-compat.yml
