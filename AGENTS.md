@@ -93,6 +93,7 @@ The currently promoted stable major is set via the `CAMUNDA_SDK_CURRENT_STABLE_M
 | `sdk-breaking-change-guard.yml` | Fail PR CI when commits contain `BREAKING CHANGE:` notes in body/footer that would trigger a major version bump; bypassed by the `breaking-change-approved` label |
 | `sdk-api-compat.yml` | Public-API compatibility guard for `stable/**`: `mode: pr` compares a PR with its base branch, `mode: release` with the last published release of the major; passes when no `N.x` release exists yet; `api-break-approved` label approves a break. Policy in `scripts/api-compat.sh` (tested in `tests/api-compat.test.mjs`); callers supply `language`, `setup-commands` and a `compare <old-dir> <new-dir>` command (exit 0/1/other) |
 | `sdk-spec-ref-guard.yml` | Validate `SPEC_REF` overrides with expiry |
+| `sdk-security-gate.yml` | Block a release while the published ref has open code scanning, Dependabot or secret scanning alerts at or above `severity-threshold` (default `high`; secret scanning alerts always block). Waits for code scanning to analyse the published commit. Gate errors block like findings do. `mode: report` only warns. Hotfix override via the `SECURITY_GATE_OVERRIDE_REASON` + `SECURITY_GATE_OVERRIDE_EXPIRES` repo variables (≤30 days). Callers must grant `contents: read`, `security-events: read`, `id-token: write` (Vault, used only by the read-only `collect` job) and list the gate in the publish job's `needs` — see "The security gate" below |
 | `sdk-detect-new-ops.yml` | Detect operations missing SDK example coverage; opens per-SDK issues and a cross-linked summary (requires `SDK_ISSUE_TOKEN` secret for cross-repo issues) |
 | `scheduled-detect-new-ops.yml` | Scheduled daily check for SDK coverage gaps with cross-repo issue creation. A thin caller: it bundles the spec, then delegates to `sdk-detect-new-ops.yml` |
 | `sdk-agent-example-coverage.yml` | Resolve a `new-operations` coverage issue by running the Copilot CLI and opening a PR. Callers supply `language`, `issue-number` and `verify-commands` |
@@ -120,12 +121,65 @@ contents, issues and pull requests. Notably there is **no `actions` permission a
 all**, so an App-token step cannot trigger a workflow, re-run a job, or even read
 another repo's run history.
 
+Its credentials are in Vault at
+`secret/data/products/agentic-experience/github.com/apps/camunda/camunda-sdk-automation`,
+the path the SDK repos' Vault roles can read. `tests/vault-paths.test.mjs` fails on
+any other path, since a stale one only surfaces at runtime as a denied login.
+
 That is why `sdk-coverage-gap-dispatch.yml` reaches the detector with a
 `repository_dispatch` (`contents: write`) rather than a `workflow_dispatch`
 (`actions: write`). Before designing anything that drives Actions across repos,
 check this list — and prefer passing `permission-<name>` to
 `actions/create-github-app-token`, which fails loudly at mint time instead of
 leaving a 403 to surface from the call itself.
+
+`sdk-security-gate.yml` needs two read permissions the installation does not
+have yet: **Dependabot alerts** (`vulnerability_alerts`) and **secret scanning
+alerts**. Until they are granted, its `dependabot` and `secret-scanning` checks
+fail at mint time, which blocks an enforcing gate. Pass
+`alert-types: code-scanning` (or `mode: report`) in the meantime.
+
+#### The security gate
+
+`sdk-security-gate.yml` is wired into each SDK's release workflow as a job the
+publish job `needs`. The points below are deliberate:
+
+- **Two jobs.** Vault login needs `id-token: write`, so `collect` holds it and
+  nothing else writable, checks nothing out, and only lists Dependabot and
+  secret scanning alerts. `gate` lists code scanning alerts with `GITHUB_TOKEN`
+  and decides, with no `id-token`. The App token cannot move between jobs: an
+  output that contains a masked value is dropped.
+- **Fail closed.** API errors, a failed `collect`, a missing result, an
+  unknown input value or a code scanning timeout are all errors. They block in
+  `enforce` mode and are never read as "no alerts". The `collect` steps use
+  `continue-on-error` only so that `gate` can apply `mode` and the override to
+  the failure.
+- **Fresh code scanning results.** CodeQL runs on the same push as the release,
+  so `gate` waits (`code-scanning-wait-minutes`, default 20, cap 45) until the
+  published commit is analysed by every tool and category that analysed the
+  baseline: its nearest ancestor with any analysis. Ancestry, not scan
+  timing, picks it, because scans of neighbouring commits finish in any
+  order; with no analysed ancestor every category seen is required.
+  It pages through the ref's analyses (up to 1,000; the API ignores its `sha`
+  filter) until the window provably holds everything needed: no analysis of
+  a commit can predate the commit, so it reaches back past the committer
+  dates of the published commit and of every ancestor up to the baseline
+  (less an hour for clock skew). If the page cap stops it first, it fails
+  closed. An analysis that reports an error never counts:
+  the gate fails at once. Tags are never analysed, so tag- and
+  release-triggered callers pass `ref: refs/heads/<branch>`.
+- **Alerts must describe the published commit.** Alerts listed by ref reflect
+  the newest analysis of each category. If that is no longer the published
+  commit when the alerts are read (a later push, or racing analyses of two
+  quick pushes), or the newest analysis of a category cannot be found, the
+  gate fails closed: re-run the release from the latest commit, or use the
+  override. With `code-scanning-wait-minutes: 0` a moved ref is a warning
+  instead.
+- **Dependabot is default-branch only.** The API has no ref filter, so on any
+  other ref (for example `stable/*`) the check is skipped with a warning.
+- **Callers using `!cancelled()` or `always()`** on the publish job must add
+  `needs.security-gate.result == 'success'`. Otherwise a failed or skipped
+  gate does not stop the publish.
 
 #### The agent workflows
 
@@ -146,11 +200,17 @@ Five design points are load-bearing and should not be undone casually:
   review threads to resolve from `triage` or the workflow inputs, never from the agent
   job. Do not move the push, the Vault step or any write permission back into the agent's
   job (camunda/sdk-infra#84).
-- **Ordering.** The run is `agent → inspect → verify → reconcile → bundle`, then `push` in
-  `publish`. Inspecting the
+- **Ordering.** The run is `agent → inspect → lint messages → verify → reconcile → bundle`,
+  then `push` in `publish`. Inspecting the
   working tree *before* verification is the only moment at which a dirty tree
   unambiguously means the agent left work uncommitted; running verify first conflates
   that with a verify command regenerating a lockfile or a recorded fixture.
+- **Commit messages are linted before publishing.** `.github/scripts/lint-commit-messages.sh`
+  runs the PR's commitlint check (same install path as `sdk-commitlint.yml`, so the same
+  commitlint version) over the agent's commits while they can still be reworded. After
+  the push the follow-up workflow only fast-forwards, so it cannot repair a bad message
+  on the branch; it rejects a rewritten history in the agent job with that explanation
+  instead of letting `publish` report it as the branch having moved.
 - **`verify-artifacts`.** Files the verify commands are allowed to regenerate are
   declared as globs. Anything they touch outside that allow-list fails the run rather
   than being swept into the commit.

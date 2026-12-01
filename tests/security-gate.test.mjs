@@ -1,0 +1,372 @@
+// Tests for .github/scripts/security-gate.mjs, the decision logic behind
+// .github/workflows/sdk-security-gate.yml. A bug here either lets a release
+// through with open alerts or blocks every SDK's release, so the policy is
+// exercised directly.
+//
+// Uses node:test (zero dependencies). Run with: node --test tests/
+
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  analysisCoverage,
+  checkOverride,
+  collectCodeScanning,
+  evaluate,
+  movedPast,
+} from "../.github/scripts/security-gate.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const scriptPath = path.resolve(__dirname, "../.github/scripts/security-gate.mjs");
+
+const SHA = "a".repeat(40);
+const PREV = "b".repeat(40);
+const NEXT = "c".repeat(40);
+const OLDER = "d".repeat(40);
+const T0 = Date.parse("2026-12-01T00:00:00Z");
+// SHA's history, newest first, excluding SHA itself.
+const HISTORY = [PREV, OLDER];
+
+/** A code scanning analysis created `minutes` after T0. */
+const analysis = (commit_sha, category, minutes, error = "") => ({
+  commit_sha,
+  category,
+  tool: { name: "CodeQL" },
+  created_at: new Date(T0 + minutes * 60_000).toISOString(),
+  error,
+});
+
+const base = {
+  mode: "enforce",
+  threshold: "high",
+  alertTypes: "code-scanning,dependabot,secret-scanning",
+  onMissingCodeScanning: "fail",
+  ref: "refs/heads/main",
+  sha: SHA,
+  today: "2026-12-01",
+};
+const ok = (alerts = []) => ({ status: "ok", alerts });
+const clean = { "code-scanning": ok(), dependabot: ok(), "secret-scanning": ok() };
+
+describe("checkOverride", () => {
+  const today = "2026-12-01";
+
+  it("is active with a reason and an expiry within 30 days", () => {
+    const o = checkOverride({ reason: "hotfix for CVE-X", expires: "2026-12-31", today });
+    assert.equal(o.active, true);
+  });
+
+  for (const [name, reason, expires, pattern] of [
+    ["expired", "r", "2026-11-30", /expired on 2026-11-30/],
+    ["too far ahead", "r", "2027-01-01", /more than 30 days/],
+    ["missing reason", "", "2026-12-05", /needs a reason/],
+    ["missing expiry", "r", "", /needs an expiry/],
+    ["calendar-invalid date", "r", "2027-02-30", /not a valid/],
+    ["out-of-range month", "r", "2026-13-01", /not a valid/],
+  ]) {
+    it(`is inactive when ${name}`, () => {
+      const o = checkOverride({ reason, expires, today });
+      assert.equal(o.active, false);
+      assert.match(o.problem, pattern);
+    });
+  }
+});
+
+describe("analysisCoverage", () => {
+  it("is incomplete until every category of the baseline commit has analysed sha", () => {
+    const analyses = [analysis(SHA, "js", 30), analysis(PREV, "js", 10), analysis(PREV, "actions", 9)];
+    const c = analysisCoverage(analyses, SHA, HISTORY);
+    assert.equal(c.complete, false);
+    assert.deepEqual(c.missing, ["CodeQL|actions"]);
+  });
+
+  it("is complete once all categories have analysed sha", () => {
+    const analyses = [analysis(SHA, "actions", 31), analysis(SHA, "js", 30), analysis(PREV, "js", 10), analysis(PREV, "actions", 9)];
+    assert.equal(analysisCoverage(analyses, SHA, HISTORY).complete, true);
+  });
+
+  it("takes the baseline from sha's ancestors, not from a newer commit's partial run", () => {
+    const analyses = [analysis(NEXT, "js", 40), analysis(SHA, "js", 30), analysis(PREV, "js", 10), analysis(PREV, "actions", 9)];
+    const c = analysisCoverage(analyses, SHA, HISTORY);
+    assert.equal(c.baselineSha, PREV);
+    assert.equal(c.complete, false);
+  });
+
+  it("ignores a newer commit whose scan finished before sha's", () => {
+    const analyses = [analysis(SHA, "js", 30), analysis(NEXT, "js", 25), analysis(PREV, "js", 10), analysis(PREV, "actions", 9)];
+    const c = analysisCoverage(analyses, SHA, HISTORY);
+    assert.equal(c.baselineSha, PREV);
+    assert.deepEqual(c.missing, ["CodeQL|actions"]);
+  });
+
+  it("requires every category seen when no ancestor has been analysed", () => {
+    const analyses = [analysis(SHA, "js", 30), analysis(NEXT, "actions", 25)];
+    assert.deepEqual(analysisCoverage(analyses, SHA, HISTORY).missing, ["CodeQL|actions"]);
+  });
+
+  it("does not count a failed analysis as coverage", () => {
+    const analyses = [analysis(SHA, "js", 30, "extraction failed"), analysis(PREV, "js", 10)];
+    const c = analysisCoverage(analyses, SHA, HISTORY);
+    assert.equal(c.complete, false);
+    assert.deepEqual(c.failed, ["CodeQL|js: extraction failed"]);
+  });
+
+  it("is incomplete when sha has not been analysed at all", () => {
+    assert.equal(analysisCoverage([analysis(PREV, "js", 10)], SHA, HISTORY).complete, false);
+  });
+});
+
+describe("movedPast", () => {
+  it("reports the commit whose analysis now determines the ref's alerts", () => {
+    const analyses = [analysis(NEXT, "js", 40), analysis(SHA, "js", 30), analysis(SHA, "actions", 31)];
+    assert.deepEqual(movedPast(analyses, SHA, ["CodeQL|js", "CodeQL|actions"]), { moved: NEXT, unresolved: [] });
+    assert.deepEqual(movedPast(analyses, SHA, ["CodeQL|actions", "CodeQL|go"]), { moved: null, unresolved: ["CodeQL|go"] });
+  });
+});
+
+describe("evaluate", () => {
+  it("passes when there are no alerts", () => {
+    const v = evaluate(base, clean);
+    assert.equal(v.blocked, false);
+    assert.equal(v.outcome, "passed");
+  });
+
+  it("blocks on alerts at or above the threshold and lists them in the summary", () => {
+    const v = evaluate(base, {
+      ...clean,
+      "code-scanning": ok([
+        { number: 7, severity: "high", rule: "js/sql-injection", url: "https://x/7" },
+        { number: 8, severity: "medium", rule: "js/weak" },
+        { number: 9, severity: null, rule: "js/unused-variable" },
+      ]),
+      dependabot: ok([{ number: 3, severity: "critical", package: "lodash", ghsa: "GHSA-1" }]),
+    });
+    assert.equal(v.blocked, true);
+    assert.deepEqual(v.blocking.map((x) => `${x.type}#${x.number}`), ["code-scanning#7", "dependabot#3"]);
+    assert.match(v.summary, /\[#7\]\(https:\/\/x\/7\)/);
+    assert.match(v.summary, /1 below threshold, 1 without a security severity/);
+  });
+
+  it("blocks on any open secret scanning alert", () => {
+    const v = evaluate(base, { ...clean, "secret-scanning": ok([{ number: 1, secretType: "npm token" }]) });
+    assert.equal(v.blocked, true);
+  });
+
+  it("respects a lower threshold", () => {
+    const v = evaluate({ ...base, threshold: "medium" }, { ...clean, "code-scanning": ok([{ number: 8, severity: "medium" }]) });
+    assert.equal(v.blocked, true);
+  });
+
+  it("blocks when a result never arrived or the API failed", () => {
+    assert.equal(evaluate(base, { "code-scanning": ok(), dependabot: ok() }).blocked, true);
+    const v = evaluate(base, { ...clean, dependabot: { status: "error", message: "HTTP 403", alerts: [] } });
+    assert.equal(v.blocked, true);
+    assert.match(v.errors[0], /Dependabot: HTTP 403/);
+  });
+
+  it("passes a skipped check with a warning", () => {
+    const v = evaluate(base, { ...clean, dependabot: { status: "skipped", message: "not the default branch", alerts: [] } });
+    assert.equal(v.blocked, false);
+    assert.match(v.warnings.join(), /not the default branch/);
+  });
+
+  it("applies on-missing-code-scanning", () => {
+    const results = { ...clean, "code-scanning": { status: "missing", message: "none", alerts: [] } };
+    assert.equal(evaluate(base, results).blocked, true);
+    const warned = evaluate({ ...base, onMissingCodeScanning: "warn" }, results);
+    assert.equal(warned.blocked, false);
+    assert.equal(warned.warnings.length, 1);
+    assert.equal(evaluate({ ...base, onMissingCodeScanning: "pass" }, results).warnings.length, 0);
+  });
+
+  it("reports instead of blocking in report mode", () => {
+    const v = evaluate({ ...base, mode: "report" }, { ...clean, dependabot: ok([{ number: 3, severity: "high" }]) });
+    assert.equal(v.blocked, false);
+    assert.equal(v.outcome, "passed in report mode");
+  });
+
+  it("passes under a valid override, and ignores an expired one", () => {
+    const results = { ...clean, dependabot: ok([{ number: 3, severity: "high" }]) };
+    const overridden = evaluate({ ...base, overrideReason: "hotfix", overrideExpires: "2026-12-10" }, results);
+    assert.equal(overridden.blocked, false);
+    assert.match(overridden.summary, /under override until 2026-12-10: hotfix/);
+    const expired = evaluate({ ...base, overrideReason: "hotfix", overrideExpires: "2026-11-01" }, results);
+    assert.equal(expired.blocked, true);
+  });
+
+  it("fails closed on invalid configuration", () => {
+    assert.equal(evaluate({ ...base, mode: "reprot" }, clean).blocked, true);
+    assert.equal(evaluate({ ...base, threshold: "severe" }, clean).blocked, true);
+    assert.equal(evaluate({ ...base, alertTypes: "codescanning" }, clean).blocked, true);
+  });
+});
+
+describe("collectCodeScanning", () => {
+  const alertsPage = [[{ number: 4, rule: { id: "js/xss", security_severity_level: "high" }, html_url: "u" }]];
+  const at = (minutes) => ({ committer: { date: new Date(T0 + minutes * 60_000).toISOString() } });
+  // Committer dates (minutes after T0) for SHA and its history.
+  const DATES = { [SHA]: 20, [PREV]: 0, [OLDER]: -200 };
+
+  /**
+   * `polls` is one list of analyses (newest first) per poll; a poll's list is
+   * served 100 per page. The last entry is reused for the re-check made after
+   * listing alerts.
+   */
+  function fakeApi(polls, dates = DATES) {
+    const calls = [];
+    let poll = -1;
+    const api = (args) => {
+      const path = args.at(-1);
+      calls.push(path);
+      if (path.includes("/commits?")) return { ok: true, data: [SHA, ...HISTORY].map((sha) => ({ sha, commit: at(dates[sha]) })) };
+      if (path.includes("/alerts")) return { ok: true, data: alertsPage };
+      const page = Number(/[?&]page=(\d+)/.exec(path)?.[1] ?? 1);
+      if (page === 1) poll = Math.min(poll + 1, polls.length - 1);
+      const list = polls[poll];
+      if (!Array.isArray(list)) return list;
+      return { ok: true, data: list.slice((page - 1) * 100, page * 100) };
+    };
+    return { api, calls };
+  }
+  const opts = { repo: "camunda/x", ref: "refs/heads/main", sha: SHA, pollSeconds: 1, wait: async () => {} };
+  const done = [analysis(SHA, "js", 30), analysis(PREV, "js", 10), analysis(OLDER, "js", -100)];
+
+  it("waits for the commit's analysis, then lists the ref's open alerts", async () => {
+    const { api, calls } = fakeApi([[analysis(PREV, "js", 10), analysis(OLDER, "js", -100)], done]);
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api });
+    assert.equal(r.status, "ok", r.message);
+    assert.deepEqual(r.alerts, [{ number: 4, severity: "high", rule: "js/xss", path: undefined, url: "u" }]);
+    // Two polls, then the recheck after listing alerts.
+    assert.equal(calls.filter((c) => c.includes("&page=1")).length, 3);
+  });
+
+  it("pages back until it finds an older analysis of the commit", async () => {
+    const filler = Array.from({ length: 150 }, (_, i) => analysis(NEXT, "js", 200 - i));
+    const { api, calls } = fakeApi([[...filler, ...done]]);
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 0, api });
+    assert.ok(calls.some((c) => c.includes("&page=2")));
+    // The ref has since moved on to NEXT, which only warns with waiting disabled.
+    assert.equal(r.status, "ok");
+    assert.match(r.message, /moved on to c{12}/);
+  });
+
+  it("pages back past the baseline's commit date to see all of its categories", async () => {
+    // A rerun of the baseline's js scan is far newer than its actions scan,
+    // which only appears on page 2.
+    const filler = Array.from({ length: 98 }, (_, i) => analysis("e".repeat(40), "js", 189 - 2 * i));
+    const page1 = [analysis(SHA, "js", 200), analysis(PREV, "js", 190), ...filler];
+    const page2 = [analysis(PREV, "actions", -100), analysis(PREV, "js", -110)];
+    const { api, calls } = fakeApi([[...page1, ...page2]], { ...DATES, [SHA]: 100, [PREV]: -300 });
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 0, api });
+    assert.ok(calls.some((c) => c.includes("&page=2")));
+    assert.match(r.message, /has not been analysed by CodeQL\|actions/);
+  });
+
+  it("fails closed when the page cap stops it proving which categories are required", async () => {
+    const flood = Array.from({ length: 1000 }, (_, i) => analysis(NEXT, "js", 5000 - i));
+    const { api } = fakeApi([[analysis(SHA, "js", 6000), ...flood]]);
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api });
+    assert.equal(r.status, "error");
+    assert.match(r.message, /do not reach back far enough/);
+  });
+
+  it("fails closed when the ref moved past the commit before alerts were read", async () => {
+    const { api } = fakeApi([done, [analysis(NEXT, "js", 40), ...done]]);
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api });
+    assert.equal(r.status, "error");
+    assert.match(r.message, /moved on to c{12}/);
+  });
+
+  it("fails closed when the recheck cannot find a checked category's latest analysis", async () => {
+    const { api } = fakeApi([done, [analysis(NEXT, "other", 40)]]);
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api });
+    assert.equal(r.status, "error");
+    assert.match(r.message, /could not establish the latest analysis/);
+  });
+
+  it("errors at once when the commit's analysis failed", async () => {
+    const { api } = fakeApi([[analysis(SHA, "js", 30, "out of memory"), analysis(PREV, "js", 10)]]);
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api });
+    assert.equal(r.status, "error");
+    assert.match(r.message, /out of memory/);
+  });
+
+  it("errors when the analysis does not arrive in time", async () => {
+    let t = 0;
+    const { api } = fakeApi([[analysis(PREV, "js", 10), analysis(OLDER, "js", -100)]]);
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 1, api, now: () => (t += 60_000) });
+    assert.equal(r.status, "error");
+    assert.match(r.message, /did not finish analysing/);
+  });
+
+  it("reads the latest analysis with a warning when waiting is disabled", async () => {
+    const { api } = fakeApi([[analysis(PREV, "js", 10), analysis(OLDER, "js", -100)]]);
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 0, api });
+    assert.equal(r.status, "ok");
+    assert.match(r.message, /waiting is disabled/);
+  });
+
+  it("reports missing when code scanning is not enabled, with a hint for tag refs", async () => {
+    const { api } = fakeApi([{ ok: false, status: 403, message: "Code scanning is not enabled for this repository" }]);
+    const r = await collectCodeScanning({ ...opts, ref: "refs/tags/v1.2.3", waitMinutes: 5, api });
+    assert.equal(r.status, "missing");
+    assert.match(r.message, /set the gate's `ref` input/);
+  });
+
+  it("reports other API failures as errors", async () => {
+    const { api } = fakeApi([{ ok: false, status: 500, message: "boom" }]);
+    assert.equal((await collectCodeScanning({ ...opts, waitMinutes: 5, api })).status, "error");
+  });
+});
+
+describe("evaluate CLI", () => {
+  it("exits 1 and writes the blocking alert to the step summary", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "security-gate-test-"));
+    try {
+      const summary = path.join(dir, "summary.md");
+      const r = spawnSync(process.execPath, [scriptPath, "evaluate"], {
+        encoding: "utf8",
+        env: {
+          PATH: process.env.PATH,
+          GITHUB_STEP_SUMMARY: summary,
+          MODE: "enforce",
+          THRESHOLD: "high",
+          ALERT_TYPES: "dependabot,secret-scanning",
+          ON_MISSING_CODE_SCANNING: "fail",
+          REF: "main",
+          SHA,
+          DEPENDABOT_RESULT: JSON.stringify(ok([{ number: 12, severity: "critical", package: "tar" }])),
+          SECRET_SCANNING_RESULT: JSON.stringify(ok()),
+          COLLECT_RESULT: "success",
+        },
+      });
+      assert.equal(r.status, 1, r.stdout + r.stderr);
+      assert.match(r.stdout, /::error::Dependabot alert #12/);
+      assert.match(readFileSync(summary, "utf8"), /Security gate: blocked[\s\S]*#12 \| critical \| tar/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("blocks when the collect job failed without producing results", () => {
+    const r = spawnSync(process.execPath, [scriptPath, "evaluate"], {
+      encoding: "utf8",
+      env: {
+        PATH: process.env.PATH,
+        MODE: "enforce",
+        THRESHOLD: "high",
+        ALERT_TYPES: "secret-scanning",
+        ON_MISSING_CODE_SCANNING: "fail",
+        REF: "refs/heads/main",
+        SHA,
+        COLLECT_RESULT: "failure",
+      },
+    });
+    assert.equal(r.status, 1);
+    assert.match(r.stdout, /collect job finished with 'failure'/);
+  });
+});
