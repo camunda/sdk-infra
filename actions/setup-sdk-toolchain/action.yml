@@ -34,7 +34,7 @@ inputs:
   node-version:
     description: 'Node.js version. Node is installed for every language.'
     required: false
-    default: '22'
+    default: '24'
   python-version:
     description: >-
       Python version. Installed for the python SDK, and for the go, rust and java SDKs
