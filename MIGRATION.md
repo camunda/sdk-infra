@@ -65,6 +65,8 @@ commitlint:
   uses: camunda/sdk-infra/.github/workflows/sdk-commitlint.yml@v1
 ```
 
+`sdk-commitlint.yml`, `sdk-bundle-spec.yml` and `actions/setup-sdk-toolchain` default to Node 24 (npm 11), so they install from lock files written by Renovate. Pass `node-version` to use another version.
+
 ### 1.3 Spec ref guard
 
 **Before** (duplicated bash in each CI):
