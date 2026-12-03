@@ -165,6 +165,12 @@ on:
       vault-jwt-audience:
         description: 'GitHub OIDC audience for Vault (VAULT_JWT_AUDIENCE)'
         required: false
+      vault-role-id:
+        description: 'Ignored: AppRole is decommissioned; the workflow logs in with the vault-jwt-* secrets'
+        required: false
+      vault-secret-id:
+        description: 'Ignored: AppRole is decommissioned; the workflow logs in with the vault-jwt-* secrets'
+        required: false
 
 jobs:
   classify:
