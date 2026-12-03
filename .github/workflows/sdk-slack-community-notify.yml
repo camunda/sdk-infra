@@ -166,10 +166,10 @@ on:
         description: 'GitHub OIDC audience for Vault (VAULT_JWT_AUDIENCE)'
         required: false
       vault-role-id:
-        description: 'Deprecated: Vault AppRole role ID, use the vault-jwt-* secrets'
+        description: 'Ignored: AppRole is decommissioned; the workflow logs in with the vault-jwt-* secrets'
         required: false
       vault-secret-id:
-        description: 'Deprecated: Vault AppRole secret ID, use the vault-jwt-* secrets'
+        description: 'Ignored: AppRole is decommissioned; the workflow logs in with the vault-jwt-* secrets'
         required: false
 
 jobs:
@@ -191,30 +191,16 @@ jobs:
       event-type: ${{ steps.classify.outputs.event_type }}
       bot-name: ${{ steps.classify.outputs.bot_name }}
     steps:
-      - name: Select Vault auth method
-        id: vault-auth
-        env:
-          VAULT_JWT_ROLE: ${{ secrets.vault-jwt-role }}
-        run: |
-          if [ -n "$VAULT_JWT_ROLE" ] && [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
-            echo "method=jwt" >> "$GITHUB_OUTPUT"
-          else
-            echo "method=approle" >> "$GITHUB_OUTPUT"
-            echo "::warning title=Vault AppRole is deprecated::Grant 'id-token: write' to the calling job and pass vault-jwt-role, vault-jwt-path and vault-jwt-audience. AppRole support will be removed from this workflow, see https://github.com/camunda/team-infrastructure/issues/1076"
-          fi
-
       - name: Import Vault secrets
         id: secrets
         uses: hashicorp/vault-action@892a26828f195e65540a40b4768ae4571f51ebfc # v4.0.0
         continue-on-error: true
         with:
           url: ${{ secrets.vault-addr }}
-          method: ${{ steps.vault-auth.outputs.method }}
-          role: ${{ steps.vault-auth.outputs.method == 'jwt' && secrets.vault-jwt-role || '' }}
-          path: ${{ steps.vault-auth.outputs.method == 'jwt' && secrets.vault-jwt-path || '' }}
-          jwtGithubAudience: ${{ steps.vault-auth.outputs.method == 'jwt' && secrets.vault-jwt-audience || '' }}
-          roleId: ${{ secrets.vault-role-id }}
-          secretId: ${{ secrets.vault-secret-id }}
+          method: jwt
+          role: ${{ secrets.vault-jwt-role }}
+          path: ${{ secrets.vault-jwt-path }}
+          jwtGithubAudience: ${{ secrets.vault-jwt-audience }}
           secrets: |
             secret/data/products/agentic-experience/github.com/apps/camunda/camunda-sdk-automation GITHUB_APP_ID;
             secret/data/products/agentic-experience/github.com/apps/camunda/camunda-sdk-automation GITHUB_APP_PRIVATE_KEY;
