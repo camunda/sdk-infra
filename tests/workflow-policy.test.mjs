@@ -14,15 +14,28 @@ const read = (name) => readFileSync(join(WORKFLOWS, name), 'utf8');
 const all = readdirSync(WORKFLOWS).filter((n) => /\.ya?ml$/.test(n));
 const code = (text) => text.split('\n').filter((l) => !/^\s*#/.test(l)).join('\n');
 
-test('pull_request_target is confined to the Slack notifier, which never checks out code', () => {
-  // sdk-slack-community-notify.yml is designed to be called from pull_request_target
-  // so that fork PRs can be announced. That is safe only while it never checks out
-  // or executes PR-controlled code, so both halves are pinned here.
+test('pull_request_target is confined to the Slack notifier, which never checks out PR code', () => {
+  // sdk-slack-community-notify.yml can still be called from pull_request_target
+  // (where a repo's Actions policy allows it) so that fork PRs can be announced.
+  // That is safe only while it never checks out or executes PR-controlled code.
+  // Its one checkout is the scheduled sweep's copy of camunda/sdk-infra, in a job
+  // that only runs on schedule or workflow_dispatch.
   const allowed = 'sdk-slack-community-notify.yml';
   for (const name of all) {
     const text = code(read(name));
     if (name === allowed) {
-      assert.doesNotMatch(text, /actions\/checkout|git (clone|checkout|fetch)|gh pr checkout/, `${name} must not check out PR code`);
+      assert.doesNotMatch(text, /git (clone|checkout|fetch)|gh pr checkout/, `${name} must not check out PR code`);
+      const [beforeSweep, sweep = ''] = text.split(/^  sweep:$/m);
+      assert.doesNotMatch(beforeSweep, /actions\/checkout/, `${name} may only check out in the sweep job`);
+      assert.match(
+        sweep,
+        /^    if: github\.event_name == 'schedule' \|\| github\.event_name == 'workflow_dispatch'$/m,
+        'the sweep job must only run on schedule or workflow_dispatch',
+      );
+      assert.doesNotMatch(sweep, /^  [a-z][\w-]*:$/m, 'the sweep job must be the last job');
+      const checkouts = sweep.split(/^\s*-?\s*uses: actions\/checkout@/m).slice(1);
+      assert.equal(checkouts.length, 1, 'the sweep checks out exactly once');
+      assert.match(checkouts[0], /^\s+repository: camunda\/sdk-infra$/m, 'the sweep may only check out camunda/sdk-infra');
     } else {
       assert.doesNotMatch(text, /pull_request_target/, `${name} must not use pull_request_target`);
     }

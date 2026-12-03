@@ -1,20 +1,35 @@
 # Reusable workflow: Notify Slack about community issues/PRs and
 # dependency-bot (Dependabot / Renovate) PRs.
 #
-# Called by SDK repos on `issues: [opened]` and
-# `pull_request_target: [opened, closed]`.
-# Classifies the event by author association and org membership:
+# Called by SDK repos on `issues: [opened]` and on a `schedule` that sweeps
+# pull requests. Classifies the author by association and org membership:
 #
 #   - Community (non-member, non-bot): urgent notification with @group mention
 #   - Dependabot / Renovate PRs: non-urgent notification (no @mention).
 #     Bot-opened *issues* (e.g. Renovate's Dependency Dashboard) stay silent.
 #   - Maintainer/collaborator/org member: skipped (no notification)
 #
+# Pull requests are swept on a schedule (the `sweep` job, logic in
+# .github/scripts/community-notify-sweep.mjs), not handled as events. GitHub's
+# default Actions policy blocks `pull_request_target` in public repositories
+# (enforced since 2026-12-02), and on `pull_request` a fork PR gets no secrets,
+# so no PR event can reach Slack for a community PR. Each sweep announces the
+# PRs opened in the last `lookback-hours` that carry no notification marker,
+# and reacts to the Slack message of the PRs merged in that window. Expect up
+# to one cron interval of delay (more when GitHub is busy).
+#
 # When `slack-bot-token` is supplied, the notification is posted with the Slack
 # Web API (chat.postMessage) instead of the incoming webhook, and the resulting
 # channel + message timestamp are recorded as a hidden marker comment on the PR.
-# When that PR is later merged, the `react-on-merge` job reads the marker back
-# and adds a :white_check_mark: reaction to the original Slack message.
+# When that PR is later merged, the sweep reads the marker back and adds a
+# :white_check_mark: reaction to the original Slack message. The marker also
+# stops the next sweep from announcing the PR again; a webhook announcement
+# records a marker without a message reference for the same reason. Only
+# markers written by github-actions[bot] are trusted.
+#
+# The `pull_request_target` event path (`classify`, `notify-*`,
+# `react-on-merge`) still works for a repo whose Actions policy allows that
+# event, but do not combine it with the sweep: both would announce a PR.
 #
 # Without a bot token the workflow falls back to the incoming webhook and no
 # reaction is possible, because webhooks return a bare `ok` with no message
@@ -39,15 +54,21 @@
 #   on:
 #     issues:
 #       types: [opened]
-#     pull_request_target:
-#       types: [opened, closed]
+#     schedule:
+#       - cron: '7-59/15 * * * *'
+#     workflow_dispatch:
+#
+#   permissions: {}
 #
 #   jobs:
 #     notify:
-#       # Skip unmerged closes: there is nothing to announce and nothing to
-#       # react to, so the reusable workflow is not called at all.
-#       if: github.event.action == 'opened' || github.event.pull_request.merged == true
+#       # One sweep at a time, so two cannot announce the same PR. Issue
+#       # events run independently.
+#       concurrency:
+#         group: community-notify-${{ github.event_name == 'issues' && github.run_id || 'sweep' }}
+#         cancel-in-progress: false
 #       permissions:
+#         contents: read   # the sweep checks out its script from camunda/sdk-infra
 #         issues: write
 #         pull-requests: write
 #         id-token: write
@@ -56,7 +77,7 @@
 #         repo-name: orchestration-cluster-api-python
 #         mention-group: ${{ vars.SLACK_MENTION_GROUP }}
 #         slack-channel-id: ${{ vars.SLACK_SDK_ALERTS_CHANNEL_ID }}
-#         author-association: ${{ github.event.pull_request.author_association || github.event.issue.author_association }}
+#         author-association: ${{ github.event.issue.author_association }}
 #       secrets:
 #         slack-webhook-url: ${{ secrets.SLACK_SDK_ALERTS }}
 #         slack-bot-token: ${{ secrets.SLACK_SDK_BOT_TOKEN }}
@@ -104,6 +125,24 @@ on:
         required: false
         default: ''
         type: string
+      lookback-hours:
+        description: >-
+          Sweep only: how far back to look for opened and merged PRs. Must
+          comfortably exceed the cron interval, so a delayed or failed sweep is
+          caught up by the next one.
+        required: false
+        default: 48
+        type: number
+      dry-run:
+        description: 'Sweep only: log what would be announced and reacted to, and change nothing.'
+        required: false
+        default: false
+        type: boolean
+      sdk-infra-ref:
+        description: 'Ref of camunda/sdk-infra to load the sweep script from.'
+        required: false
+        default: 'v1'
+        type: string
     secrets:
       slack-webhook-url:
         description: 'Slack Incoming Webhook URL'
@@ -135,8 +174,12 @@ on:
 
 jobs:
   classify:
-    # Only classify on open; `closed` events are handled by react-on-merge.
-    if: github.event.action != 'closed'
+    # Only classify on open; `closed` events are handled by react-on-merge, and
+    # scheduled or manual runs by `sweep`.
+    if: >-
+      github.event.action != 'closed' &&
+      github.event_name != 'schedule' &&
+      github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 2
     # No permissions block: the job inherits the caller's grant, which includes id-token: write for the Vault JWT login.
@@ -560,3 +603,75 @@ jobs:
               + (if .provided then " | provided: \(.provided)" else "" end)')"
             exit 1
           fi
+
+  sweep:
+    # Announces new PRs and reacts to merged ones on a schedule; see the header
+    # and .github/scripts/community-notify-sweep.mjs. PR titles and logins are
+    # only data here: nothing from the calling repo is checked out or run.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read        # check out the sweep script from camunda/sdk-infra
+      issues: write         # marker comments (Issues Comments API, see the header)
+      pull-requests: write
+      id-token: write       # Vault JWT login for the App token
+    steps:
+      - name: Check out shared sdk-infra helpers
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          repository: camunda/sdk-infra
+          ref: ${{ inputs.sdk-infra-ref }}
+          path: .sdk-infra
+          persist-credentials: false
+
+      # The App token only checks org membership. Without it the sweep still
+      # runs and falls back to author_association, as the event path does.
+      - name: Import Vault secrets
+        id: secrets
+        continue-on-error: true
+        uses: hashicorp/vault-action@892a26828f195e65540a40b4768ae4571f51ebfc # v4.0.0
+        with:
+          url: ${{ secrets.vault-addr }}
+          method: jwt
+          path: ${{ secrets.vault-jwt-path }}
+          role: ${{ secrets.vault-jwt-role }}
+          jwtGithubAudience: ${{ secrets.vault-jwt-audience }}
+          exportEnv: false
+          secrets: |
+            secret/data/products/agentic-experience/github.com/apps/camunda/camunda-sdk-automation GITHUB_APP_ID | APP_ID ;
+            secret/data/products/agentic-experience/github.com/apps/camunda/camunda-sdk-automation GITHUB_APP_PRIVATE_KEY | APP_PRIVATE_KEY ;
+
+      # github.event.repository is not reliable on `schedule`, and an empty
+      # `repositories` would widen the token to the whole installation.
+      - name: Resolve the repository name
+        id: repo
+        run: echo "name=${GITHUB_REPOSITORY#*/}" >> "$GITHUB_OUTPUT"
+
+      - name: Generate GitHub App token
+        id: app-token
+        if: steps.secrets.outcome == 'success'
+        continue-on-error: true
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ steps.secrets.outputs.APP_ID }}
+          private-key: ${{ steps.secrets.outputs.APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.repo.outputs.name }}
+          # Read-only org membership, and nothing else. Fails at mint time if
+          # the installation lacks it, instead of a silent 404 later.
+          permission-members: read
+
+      - name: Sweep pull requests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: ${{ github.repository }}
+          REPO_NAME: ${{ inputs.repo-name }}
+          MENTION_GROUP: ${{ inputs.mention-group }}
+          CHANNEL_ID: ${{ inputs.slack-channel-id }}
+          SLACK_BOT_TOKEN: ${{ secrets.slack-bot-token }}
+          SLACK_WEBHOOK_URL: ${{ secrets.slack-webhook-url }}
+          LOOKBACK_HOURS: ${{ inputs.lookback-hours }}
+          DRY_RUN: ${{ inputs.dry-run }}
+        run: node .sdk-infra/.github/scripts/community-notify-sweep.mjs
