@@ -40,7 +40,8 @@ const NOTIFIED_MARKER = "<!-- slack-notified -->";
  */
 export function classifyPr(pr) {
   const login = pr.user?.login ?? "";
-  if (DEPENDENCY_BOTS[login]) return { category: "dependency-bot", botName: DEPENDENCY_BOTS[login] };
+  // Own properties only: a login such as `constructor` must not match Object.prototype.
+  if (Object.hasOwn(DEPENDENCY_BOTS, login)) return { category: "dependency-bot", botName: DEPENDENCY_BOTS[login] };
   if (pr.user?.type === "Bot" || login.endsWith("[bot]")) return { category: "skip", reason: "bot" };
   if (MAINTAINER_ASSOCIATIONS.includes(pr.author_association)) return { category: "skip", reason: pr.author_association };
   return { category: "community" };

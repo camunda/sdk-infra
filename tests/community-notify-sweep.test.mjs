@@ -99,6 +99,13 @@ describe("classifyPr", () => {
     assert.equal(classifyPr(pr(1, { login: "camunda-sdk-automation[bot]", type: "Bot", assoc: "NONE" })).category, "skip");
     assert.equal(classifyPr(pr(1, { login: "Copilot", type: "Bot", assoc: "NONE" })).category, "skip");
   });
+
+  it("does not treat a login that names an Object.prototype property as a bot", () => {
+    for (const login of ["constructor", "toString", "__proto__"]) {
+      assert.equal(classifyPr(pr(1, { login, assoc: "MEMBER" })).category, "skip");
+      assert.equal(classifyPr(pr(1, { login, assoc: "NONE" })).category, "community");
+    }
+  });
 });
 
 describe("findMarker", () => {
