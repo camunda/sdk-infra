@@ -182,6 +182,20 @@ describe("sweep", () => {
     assert.equal(slack.posts.length, 0);
   });
 
+  it("holds back a community PR when org membership cannot be checked, and retries later", async () => {
+    // GITHUB_TOKEN reports private org members as CONTRIBUTOR; a Vault outage
+    // once announced every member's PR as community.
+    const gh = fakeApi({ prs: [pr(7, { login: "maybe-member", assoc: "CONTRIBUTOR" }), pr(9, { login: "dependabot[bot]", type: "Bot" })] });
+    const slack = fakeSlack();
+    const held = await run({ api: gh.api, slack, isOrgMember: () => null });
+    assert.deepEqual(held.notified, [9]);
+    assert.equal(gh.writes.filter((w) => w.number === 7).length, 0);
+    assert.match(held.errors.join("\n"), /#7: could not check whether maybe-member is an org member/);
+
+    const later = await run({ api: fakeApi({ prs: [pr(7, { login: "maybe-member", assoc: "CONTRIBUTOR" })] }).api, slack, isOrgMember: () => false });
+    assert.deepEqual(later.notified, [7]);
+  });
+
   it("announces dependency bot PRs without the mention", async () => {
     const gh = fakeApi({ prs: [pr(9, { login: "dependabot[bot]", type: "Bot" })] });
     const slack = fakeSlack();

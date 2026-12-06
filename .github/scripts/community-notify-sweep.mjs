@@ -164,6 +164,13 @@ export async function sweep({ repo, repoName, cutoff, api, isOrgMember, slack, m
         log(`#${pr.number}: ${pr.user.login} is an org member (author_association=${pr.author_association}); not announced.`);
         continue;
       }
+      // Fail closed: the workflow token reports private org members as
+      // CONTRIBUTOR, so without the membership check every member's PR would
+      // look like community. The PR stays unmarked, so the next sweep retries.
+      if (member !== false) {
+        errors.push(`#${pr.number}: could not check whether ${pr.user.login} is an org member; not announced, the next sweep retries.`);
+        continue;
+      }
     }
     const comments = listComments(api, repo, pr.number);
     if (!comments.ok) {
@@ -297,14 +304,14 @@ async function main() {
     console.log("::warning::Neither slack-bot-token nor slack-webhook-url is set; nothing can be announced.");
   }
   if (!env.APP_TOKEN) {
-    console.log("::warning::No camunda-sdk-automation App token, so org membership is not checked: an org member GitHub reports as CONTRIBUTOR is announced as community.");
+    console.log("::warning::No camunda-sdk-automation App token (Vault or token minting failed), so org membership cannot be checked: community PRs are held back until a sweep can check it.");
   }
   const memberCache = new Map();
   const isOrgMember = (login) => {
     if (!env.APP_TOKEN) return null;
     if (!memberCache.has(login)) {
-      // 204: member; 404: not. Anything else is unknown and treated as not a
-      // member: one notification too many beats a missed community PR.
+      // 204: member; 404: not. Anything else is unknown, and the sweep holds
+      // the PR back rather than announcing a possible member as community.
       const res = gh([`orgs/${owner}/members/${login}`], env.APP_TOKEN);
       memberCache.set(login, res.ok ? true : res.status === 404 ? false : null);
     }
