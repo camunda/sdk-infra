@@ -612,7 +612,9 @@ jobs:
           persist-credentials: false
 
       # The App token only checks org membership. Without it the sweep still
-      # runs and falls back to author_association, as the event path does.
+      # announces dependency bot PRs and reacts to merges, but holds back
+      # community PRs and fails: GITHUB_TOKEN reports private org members as
+      # CONTRIBUTOR, so author_association alone would announce them.
       - name: Import Vault secrets
         id: secrets
         continue-on-error: true
