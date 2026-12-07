@@ -94,7 +94,7 @@ The currently promoted stable major is set via the `CAMUNDA_SDK_CURRENT_STABLE_M
 | `sdk-api-compat.yml` | Public-API compatibility guard for `stable/**`: `mode: pr` compares a PR with its base branch, `mode: release` with the last published release of the major; passes when no `N.x` release exists yet; `api-break-approved` label approves a break. Policy in `scripts/api-compat.sh` (tested in `tests/api-compat.test.mjs`); callers supply `language`, `setup-commands` and a `compare <old-dir> <new-dir>` command (exit 0/1/other) |
 | `sdk-api-compat-selftest.yml` | Self-test of `sdk-api-compat.yml` on PRs that change it: PR mode (base checkout, `api-break-approved` label added/removed re-evaluated) with the JS SDK's real `scripts/api-compat.ts` (pinned commit) judging `tests/fixtures/api-compat/js`. Assertions in `.github/scripts/api-compat-selftest-compare.sh`. Not callable |
 | `sdk-spec-ref-guard.yml` | Validate `SPEC_REF` overrides with expiry |
-| `sdk-security-gate.yml` | Block a release while the published ref has open code scanning, Dependabot or secret scanning alerts at or above `severity-threshold` (default `high`; secret scanning alerts always block). Waits for code scanning to analyse the published commit. Gate errors block like findings do. `mode: report` only warns. Hotfix override via the `SECURITY_GATE_OVERRIDE_REASON` + `SECURITY_GATE_OVERRIDE_EXPIRES` repo variables (≤30 days). Callers must grant `contents: read`, `security-events: read`, `id-token: write` (Vault, used only by the read-only `collect` job) and list the gate in the publish job's `needs` — see "The security gate" below |
+| `sdk-security-gate.yml` | Block a release while the published ref has open code scanning, Dependabot or secret scanning alerts at or above `severity-threshold` (default `high`; secret scanning alerts always block). Waits for code scanning to analyse the published commit; on a timeout it checks the ref's latest analysis instead. Infrastructure errors (Vault, App token, GitHub API) only warn, as "not checked"; other gate errors block like findings do. `mode: report` only warns. Hotfix override via the `SECURITY_GATE_OVERRIDE_REASON` + `SECURITY_GATE_OVERRIDE_EXPIRES` repo variables (≤30 days). Callers must grant `contents: read`, `security-events: read`, `id-token: write` (Vault, used only by the read-only `collect` job) and list the gate in the publish job's `needs` — see "The security gate" below |
 | `sdk-detect-new-ops.yml` | Detect operations missing SDK example coverage; opens per-SDK issues and a cross-linked summary (requires `SDK_ISSUE_TOKEN` secret for cross-repo issues) |
 | `scheduled-detect-new-ops.yml` | Scheduled daily check for SDK coverage gaps with cross-repo issue creation. A thin caller: it bundles the spec, then delegates to `sdk-detect-new-ops.yml` |
 | `sdk-agent-example-coverage.yml` | Resolve a `new-operations` coverage issue by running the Copilot CLI and opening a PR. Callers supply `language`, `issue-number` and `verify-commands` |
@@ -150,11 +150,25 @@ publish job `needs`. The points below are deliberate:
   secret scanning alerts. `gate` lists code scanning alerts with `GITHUB_TOKEN`
   and decides, with no `id-token`. The App token cannot move between jobs: an
   output that contains a masked value is dropped.
-- **Fail closed.** API errors, a failed `collect`, a missing result, an
-  unknown input value or a code scanning timeout are all errors. They block in
-  `enforce` mode and are never read as "no alerts". The `collect` steps use
-  `continue-on-error` only so that `gate` can apply `mode` and the override to
-  the failure.
+- **Fail open on infrastructure, closed on everything else.** Errors from
+  infrastructure the repo does not control (a Vault or App token failure, a
+  GitHub API failure, a failed `collect` job) mark that alert type "not
+  checked": a warning and a callout in the summary, but no block, so an outage
+  cannot stop every SDK from releasing. Alerts the gate did read still block.
+  `collect` has job-level `continue-on-error`, so its failure cannot fail the
+  reusable workflow; its `completed` output tells `gate` whether it finished.
+  It writes the Dependabot result before listing secret scanning, and bounds
+  each listing at 180 seconds, so a stall in one type cannot discard the
+  other's alerts.
+  A code scanning timeout falls back to the ref's latest completed analysis,
+  so its open alerts still block, but findings new in the published commit
+  are not checked; the categories that did analyse it are still checked for
+  having moved on. If only the freshness re-check fails, the alerts already
+  read are kept and still block. Everything else blocks in `enforce` mode and is never read
+  as "no alerts": a missing result (a crash in the gate itself), an analysis
+  that reported an error, an unknown input value, and the freshness failures
+  below. The `collect` steps use `continue-on-error` only so that `gate` can
+  judge the failure.
 - **Fresh code scanning results.** CodeQL runs on the same push as the release,
   so `gate` waits (`code-scanning-wait-minutes`, default 20, cap 45) until the
   published commit is analysed by every tool and category that analysed the

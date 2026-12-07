@@ -161,11 +161,22 @@ describe("evaluate", () => {
     assert.equal(v.blocked, true);
   });
 
-  it("blocks when a result never arrived or the API failed", () => {
+  it("blocks when a result never arrived or a check failed for a non-infrastructure reason", () => {
     assert.equal(evaluate(base, { "code-scanning": ok(), dependabot: ok() }).blocked, true);
-    const v = evaluate(base, { ...clean, dependabot: { status: "error", message: "HTTP 403", alerts: [] } });
+    const v = evaluate(base, { ...clean, "code-scanning": { status: "error", message: "analysis failed", alerts: [] } });
     assert.equal(v.blocked, true);
-    assert.match(v.errors[0], /Dependabot: HTTP 403/);
+    assert.match(v.errors[0], /Code scanning: analysis failed/);
+  });
+
+  it("fails open on infrastructure errors but still blocks on alerts it did read", () => {
+    const down = { status: "error", infra: true, message: "could not mint an App token (Vault: failure)", alerts: [] };
+    const v = evaluate(base, { ...clean, dependabot: down, "secret-scanning": down });
+    assert.equal(v.blocked, false);
+    assert.equal(v.outcome, "passed");
+    assert.equal(v.unchecked.length, 2);
+    assert.match(v.summary, /Not checked \(infrastructure error\)[\s\S]*Vault: failure/);
+    const withAlert = evaluate(base, { ...clean, dependabot: down, "code-scanning": ok([{ number: 22, severity: "high" }]) });
+    assert.equal(withAlert.blocked, true);
   });
 
   it("passes a skipped check with a warning", () => {
@@ -295,12 +306,113 @@ describe("collectCodeScanning", () => {
     assert.match(r.message, /out of memory/);
   });
 
-  it("errors when the analysis does not arrive in time", async () => {
+  it("falls back to the ref's latest analysis when the commit's does not arrive in time", async () => {
     let t = 0;
     const { api } = fakeApi([[analysis(PREV, "js", 10), analysis(OLDER, "js", -100)]]);
     const r = await collectCodeScanning({ ...opts, waitMinutes: 1, api, now: () => (t += 60_000) });
+    // The ref's open alerts are still read and can block.
+    assert.equal(r.status, "ok");
+    assert.equal(r.alerts.length, 1);
+    assert.match(r.message, /did not finish analysing[\s\S]*not checked/);
+  });
+
+  it("on a timeout, still fails closed when a category the commit did analyse has moved on", async () => {
+    let t = 0;
+    const partial = [analysis(SHA, "js", 30), analysis(PREV, "js", 10), analysis(PREV, "actions", 11)];
+    const { api } = fakeApi([partial, [analysis(NEXT, "js", 40), ...partial]]);
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 1, api, now: () => (t += 60_000) });
     assert.equal(r.status, "error");
-    assert.match(r.message, /did not finish analysing/);
+    assert.notEqual(r.infra, true);
+    assert.match(r.message, /moved on to c{12}/);
+  });
+
+  it("on a timeout, fails closed when the missing category reports a failed analysis during the recheck", async () => {
+    let t = 0;
+    const partial = [analysis(SHA, "js", 30), analysis(PREV, "js", 10), analysis(PREV, "actions", 11)];
+    const { api } = fakeApi([partial, [analysis(SHA, "actions", 35, "extraction failed"), ...partial]]);
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 1, api, now: () => (t += 60_000) });
+    assert.equal(r.status, "error");
+    assert.notEqual(r.infra, true);
+    assert.match(r.message, /extraction failed/);
+  });
+
+  it("on a timeout with nothing analysed yet, still blocks on a late analysis failure", async () => {
+    let t = 0;
+    const before = [analysis(PREV, "js", 10), analysis(OLDER, "js", -100)];
+    const { api } = fakeApi([before, [analysis(SHA, "js", 35, "extraction failed"), ...before]]);
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 1, api, now: () => (t += 60_000) });
+    assert.equal(r.status, "error");
+    assert.match(r.message, /extraction failed/);
+  });
+
+  it("rechecks a window that reaches every analysis of the commit, not just the first page", async () => {
+    let t = 0;
+    // js analysed the commit; actions timed out, then failed. The failure sits
+    // on page 2, behind 100 newer analyses of other commits.
+    const partial = [analysis(SHA, "js", 30), analysis(PREV, "js", 10), analysis(PREV, "actions", 11)];
+    const filler = Array.from({ length: 99 }, (_, i) => analysis("e".repeat(40), "other", 300 - i));
+    const recheck = [analysis(SHA, "js", 301), ...filler, analysis(SHA, "actions", 31, "extraction failed"), ...partial];
+    const { api, calls } = fakeApi([partial, recheck]);
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 1, api, now: () => (t += 60_000) });
+    assert.ok(calls.some((c) => c.includes("&page=2")));
+    assert.equal(r.status, "error");
+    assert.match(r.message, /extraction failed/);
+  });
+
+  it("blocks on a failed analysis seen on a page read before an API error", async () => {
+    // Page 1 shows the commit's failed analysis; page 2 errors.
+    const page1 = [analysis(SHA, "js", 30, "extraction failed"), ...Array.from({ length: 99 }, (_, i) => analysis(NEXT, "other", 200 - i))];
+    const calls = [];
+    const api = (args) => {
+      const path = args.at(-1);
+      calls.push(path);
+      if (path.includes("/commits?")) return { ok: true, data: [SHA, ...HISTORY].map((sha) => ({ sha, commit: at(DATES[sha]) })) };
+      if (/[?&]page=2/.test(path)) return { ok: false, status: 502, message: "bad gateway" };
+      return { ok: true, data: page1 };
+    };
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api });
+    assert.equal(r.status, "error");
+    assert.notEqual(r.infra, true);
+    assert.match(r.message, /extraction failed/);
+  });
+
+  it("on a timeout, fails closed when a category that finished late has moved on", async () => {
+    let t = 0;
+    // js analysed the commit in time; actions finished during alert listing
+    // and was then superseded by a newer commit.
+    const partial = [analysis(SHA, "js", 30), analysis(PREV, "js", 10), analysis(PREV, "actions", 11)];
+    const recheck = [analysis(NEXT, "actions", 40), analysis(SHA, "actions", 35), ...partial];
+    const { api } = fakeApi([partial, recheck]);
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 1, api, now: () => (t += 60_000) });
+    assert.equal(r.status, "error");
+    assert.match(r.message, /moved on to c{12}/);
+  });
+
+  it("blocks on a moved ref seen on a recheck page read before an API error", async () => {
+    let poll = 0;
+    const page1 = [analysis(NEXT, "js", 40), ...Array.from({ length: 99 }, (_, i) => analysis("e".repeat(40), "other", 39 - i * 0.1))];
+    const api = (args) => {
+      const path = args.at(-1);
+      if (path.includes("/commits?")) return { ok: true, data: [SHA, ...HISTORY].map((sha) => ({ sha, commit: at(DATES[sha]) })) };
+      if (path.includes("/alerts")) return { ok: true, data: alertsPage };
+      if (/[?&]page=1(&|$)/.test(path)) poll += 1;
+      if (poll === 1) return { ok: true, data: done };
+      if (/[?&]page=2/.test(path)) return { ok: false, status: 502, message: "bad gateway" };
+      return { ok: true, data: page1 };
+    };
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api });
+    assert.equal(r.status, "error");
+    assert.match(r.message, /moved on to c{12}/);
+  });
+
+  it("keeps the alerts it read when the freshness recheck fails", async () => {
+    const { api } = fakeApi([done, { ok: false, status: 502, message: "bad gateway" }]);
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api });
+    assert.equal(r.status, "ok");
+    assert.equal(r.alerts.length, 1);
+    assert.match(r.message, /freshness was not verified/);
+    const v = evaluate(base, { ...clean, "code-scanning": r });
+    assert.equal(v.blocked, true);
   });
 
   it("reads the latest analysis with a warning when waiting is disabled", async () => {
@@ -317,9 +429,11 @@ describe("collectCodeScanning", () => {
     assert.match(r.message, /set the gate's `ref` input/);
   });
 
-  it("reports other API failures as errors", async () => {
+  it("reports other API failures as infrastructure errors", async () => {
     const { api } = fakeApi([{ ok: false, status: 500, message: "boom" }]);
-    assert.equal((await collectCodeScanning({ ...opts, waitMinutes: 5, api })).status, "error");
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api });
+    assert.equal(r.status, "error");
+    assert.equal(r.infra, true);
   });
 });
 
@@ -352,7 +466,7 @@ describe("evaluate CLI", () => {
     }
   });
 
-  it("blocks when the collect job failed without producing results", () => {
+  it("fails open when the collect job failed without producing results", () => {
     const r = spawnSync(process.execPath, [scriptPath, "evaluate"], {
       encoding: "utf8",
       env: {
@@ -366,7 +480,26 @@ describe("evaluate CLI", () => {
         COLLECT_RESULT: "failure",
       },
     });
-    assert.equal(r.status, 1);
-    assert.match(r.stdout, /collect job finished with 'failure'/);
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.match(r.stdout, /::warning::Not checked \(infrastructure error\): Secret scanning: the collect job did not complete \(result 'failure'\)/);
+  });
+
+  it("treats a collect that reports success without completing as failed", () => {
+    // continue-on-error can turn a failed collect's result into success.
+    const r = spawnSync(process.execPath, [scriptPath, "evaluate"], {
+      encoding: "utf8",
+      env: {
+        PATH: process.env.PATH,
+        MODE: "enforce",
+        THRESHOLD: "high",
+        ALERT_TYPES: "secret-scanning",
+        ON_MISSING_CODE_SCANNING: "fail",
+        REF: "refs/heads/main",
+        SHA,
+        COLLECT_RESULT: "success",
+      },
+    });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.match(r.stdout, /Not checked \(infrastructure error\): Secret scanning: the collect job did not complete/);
   });
 });

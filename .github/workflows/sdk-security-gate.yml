@@ -104,8 +104,9 @@ on:
       code-scanning-wait-minutes:
         description: >-
           How long to wait for code scanning to analyse `sha` (capped at 45).
-          Timing out blocks the release. 0 disables waiting and reads the latest
-          analysis of the ref.
+          On a timeout the gate warns and checks the ref's latest completed
+          analysis instead. 0 disables waiting and reads the latest analysis of
+          the ref.
         required: false
         default: 20
         type: number
@@ -139,12 +140,17 @@ jobs:
     if: contains(inputs.alert-types, 'dependabot') || contains(inputs.alert-types, 'secret-scanning')
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # A failed collect (runner loss, timeout) is an infrastructure error: it
+    # must not fail the reusable workflow, which callers' publish jobs need.
+    # `gate` reads `completed` to tell a finished collect from a failed one.
+    continue-on-error: true
     permissions:
       contents: read
       id-token: write
     outputs:
       dependabot: ${{ steps.fetch.outputs.dependabot }}
       secret-scanning: ${{ steps.fetch.outputs.secret-scanning }}
+      completed: ${{ steps.fetch.outputs.completed }}
     steps:
       - name: Plan
         id: plan
@@ -242,16 +248,26 @@ jobs:
             jq -cn --arg status "$1" --arg message "$2" --argjson alerts "${3:-[]}" \
               '{status: $status, alerts: $alerts} + (if $message == "" then {} else {message: $message} end)'
           }
+          # Vault, App token and API failures are infrastructure errors: the
+          # gate reports the type as not checked instead of blocking.
+          infra_error() {
+            jq -cn --arg message "$1" '{status: "error", infra: true, message: $message, alerts: []}'
+          }
 
           # Prints the slurped pages on success, or the API's error message.
           list() {
-            local out err message
+            local out err message status
             err=$(mktemp)
-            if out=$(gh api --paginate --slurp "$1" 2>"$err"); then
+            # Bounded, so a stalled listing is an infrastructure error for that
+            # alert type rather than a job timeout that loses every result.
+            out=$(timeout "${LIST_TIMEOUT:-180}" gh api --paginate --slurp "$1" 2>"$err")
+            status=$?
+            if [ "$status" -eq 0 ]; then
               printf '%s' "$out"
               return 0
             fi
             message=$(jq -r 'if type == "array" then .[0] else . end | .message? // empty' <<<"$out" 2>/dev/null || true)
+            [ "$status" -eq 124 ] && message="timed out after ${LIST_TIMEOUT:-180} seconds"
             printf '%s' "${message:-$(cat "$err")}"
             return 1
           }
@@ -266,7 +282,7 @@ jobs:
             skip) dependabot=$(result skipped "Dependabot alerts only describe the default branch (${DEFAULT_BRANCH}), not ${REF}; not checked.") ;;
             *)
               if [ -n "$token_problem" ]; then
-                dependabot=$(result error "$token_problem")
+                dependabot=$(infra_error "$token_problem")
               elif body=$(list "repos/${GITHUB_REPOSITORY}/dependabot/alerts?state=open&per_page=100"); then
                 alerts=$(jq -c 'add // [] | map({
                     number,
@@ -278,16 +294,19 @@ jobs:
                     url: .html_url})' <<<"$body")
                 dependabot=$(result ok "" "$alerts")
               else
-                dependabot=$(result error "listing Dependabot alerts failed: ${body}")
+                dependabot=$(infra_error "listing Dependabot alerts failed: ${body}")
               fi
               ;;
           esac
+
+          # Written now, so a later failure cannot discard a result already read.
+          echo "dependabot=${dependabot}" >> "$GITHUB_OUTPUT"
 
           case "$SECRET_SCANNING" in
             off) secret_scanning="" ;;
             *)
               if [ -n "$token_problem" ]; then
-                secret_scanning=$(result error "$token_problem")
+                secret_scanning=$(infra_error "$token_problem")
               # hide_secret keeps the leaked value out of the response, and so
               # out of the job outputs and logs.
               elif body=$(list "repos/${GITHUB_REPOSITORY}/secret-scanning/alerts?state=open&per_page=100&hide_secret=true"); then
@@ -297,7 +316,7 @@ jobs:
                     url: .html_url})' <<<"$body")
                 secret_scanning=$(result ok "" "$alerts")
               else
-                secret_scanning=$(result error "listing secret scanning alerts failed: ${body}")
+                secret_scanning=$(infra_error "listing secret scanning alerts failed: ${body}")
               fi
               ;;
           esac
@@ -305,14 +324,14 @@ jobs:
           echo "Dependabot: ${dependabot:-not checked}"
           echo "Secret scanning: ${secret_scanning:-not checked}"
           {
-            echo "dependabot=${dependabot}"
             echo "secret-scanning=${secret_scanning}"
+            echo "completed=true"
           } >> "$GITHUB_OUTPUT"
 
   gate:
     needs: collect
     # Runs even when `collect` is skipped (types not selected) or failed; the
-    # script turns a failed collect into a blocking error.
+    # script reports a failed collect's types as not checked.
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -354,4 +373,5 @@ jobs:
           DEPENDABOT_RESULT: ${{ needs.collect.outputs.dependabot }}
           SECRET_SCANNING_RESULT: ${{ needs.collect.outputs.secret-scanning }}
           COLLECT_RESULT: ${{ needs.collect.result }}
+          COLLECT_COMPLETED: ${{ needs.collect.outputs.completed }}
         run: node .sdk-infra/.github/scripts/security-gate.mjs evaluate
