@@ -446,10 +446,17 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
   }));
 
   // Alerts listed by ref describe the newest analysis of each category. Checked
-  // after listing, so a push that lands during collection is caught too.
-  if (coverage.complete) {
+  // after listing, so a push that lands during collection is caught too. On a
+  // timeout this still covers the categories that did analyse the commit, so a
+  // newer commit's analysis cannot stand in for them.
+  if (coverage.present.length) {
     const after = fetchAnalyses(api, repo, query, (all) => !movedPast(all, sha, coverage.present).unresolved.length);
-    if (!after.ok) return infra(`re-reading analyses failed: ${after.message}`);
+    if (!after.ok) {
+      // Keep the alerts already read: they still block. Only the freshness
+      // check fails open.
+      const note = `re-reading analyses to confirm the alerts describe ${sha.slice(0, 12)} failed (${after.message}), so freshness was not verified.`;
+      return { status: "ok", message: message ? `${message} Also, ${note}` : note, alerts };
+    }
     const { moved, unresolved } = movedPast(after.data, sha, coverage.present);
     if (unresolved.length) {
       return fail(`could not establish the latest analysis of ${ref} for ${unresolved.join(", ")}, so its alerts may describe another commit.`);
@@ -457,7 +464,7 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
     if (moved) {
       const text = `${ref} has moved on to ${moved.slice(0, 12)}, so its open alerts describe that commit rather than ${sha.slice(0, 12)}.`;
       if (waitMinutes > 0) return fail(`${text} Re-run the release from the latest commit, or use the override.`);
-      message = text;
+      message = message ? `${message} ${text}` : text;
     }
   }
   return { status: "ok", ...(message ? { message } : {}), alerts };
@@ -503,9 +510,13 @@ async function main(command) {
     };
     // The collect job failed outright (for example the runner died) rather
     // than recording an error, so its types have no trustworthy result.
-    if (env.COLLECT_RESULT && !["success", "skipped"].includes(env.COLLECT_RESULT)) {
+    // `collect` has job-level continue-on-error, so its result can read as
+    // success after a failure; COLLECT_COMPLETED is set only by its last step.
+    const collectFailed = env.COLLECT_RESULT && env.COLLECT_RESULT !== "skipped"
+      && (env.COLLECT_RESULT !== "success" || env.COLLECT_COMPLETED !== "true");
+    if (collectFailed) {
       for (const type of ["dependabot", "secret-scanning"]) {
-        results[type] ??= { status: "error", infra: true, message: `the collect job finished with '${env.COLLECT_RESULT}'.`, alerts: [] };
+        results[type] ??= { status: "error", infra: true, message: `the collect job did not complete (result '${env.COLLECT_RESULT}').`, alerts: [] };
       }
     }
     const verdict = evaluate(

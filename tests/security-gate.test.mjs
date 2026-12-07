@@ -316,6 +316,26 @@ describe("collectCodeScanning", () => {
     assert.match(r.message, /did not finish analysing[\s\S]*not checked/);
   });
 
+  it("on a timeout, still fails closed when a category the commit did analyse has moved on", async () => {
+    let t = 0;
+    const partial = [analysis(SHA, "js", 30), analysis(PREV, "js", 10), analysis(PREV, "actions", 11)];
+    const { api } = fakeApi([partial, [analysis(NEXT, "js", 40), ...partial]]);
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 1, api, now: () => (t += 60_000) });
+    assert.equal(r.status, "error");
+    assert.notEqual(r.infra, true);
+    assert.match(r.message, /moved on to c{12}/);
+  });
+
+  it("keeps the alerts it read when the freshness recheck fails", async () => {
+    const { api } = fakeApi([done, { ok: false, status: 502, message: "bad gateway" }]);
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api });
+    assert.equal(r.status, "ok");
+    assert.equal(r.alerts.length, 1);
+    assert.match(r.message, /freshness was not verified/);
+    const v = evaluate(base, { ...clean, "code-scanning": r });
+    assert.equal(v.blocked, true);
+  });
+
   it("reads the latest analysis with a warning when waiting is disabled", async () => {
     const { api } = fakeApi([[analysis(PREV, "js", 10), analysis(OLDER, "js", -100)]]);
     const r = await collectCodeScanning({ ...opts, waitMinutes: 0, api });
@@ -382,6 +402,25 @@ describe("evaluate CLI", () => {
       },
     });
     assert.equal(r.status, 0, r.stdout + r.stderr);
-    assert.match(r.stdout, /::warning::Not checked \(infrastructure error\): Secret scanning: the collect job finished with 'failure'/);
+    assert.match(r.stdout, /::warning::Not checked \(infrastructure error\): Secret scanning: the collect job did not complete \(result 'failure'\)/);
+  });
+
+  it("treats a collect that reports success without completing as failed", () => {
+    // continue-on-error can turn a failed collect's result into success.
+    const r = spawnSync(process.execPath, [scriptPath, "evaluate"], {
+      encoding: "utf8",
+      env: {
+        PATH: process.env.PATH,
+        MODE: "enforce",
+        THRESHOLD: "high",
+        ALERT_TYPES: "secret-scanning",
+        ON_MISSING_CODE_SCANNING: "fail",
+        REF: "refs/heads/main",
+        SHA,
+        COLLECT_RESULT: "success",
+      },
+    });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.match(r.stdout, /Not checked \(infrastructure error\): Secret scanning: the collect job did not complete/);
   });
 });

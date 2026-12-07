@@ -155,9 +155,13 @@ publish job `needs`. The points below are deliberate:
   GitHub API failure, a failed `collect` job) mark that alert type "not
   checked": a warning and a callout in the summary, but no block, so an outage
   cannot stop every SDK from releasing. Alerts the gate did read still block.
+  `collect` has job-level `continue-on-error`, so its failure cannot fail the
+  reusable workflow; its `completed` output tells `gate` whether it finished.
   A code scanning timeout falls back to the ref's latest completed analysis,
   so its open alerts still block, but findings new in the published commit
-  are not checked. Everything else blocks in `enforce` mode and is never read
+  are not checked; the categories that did analyse it are still checked for
+  having moved on. If only the freshness re-check fails, the alerts already
+  read are kept and still block. Everything else blocks in `enforce` mode and is never read
   as "no alerts": a missing result (a crash in the gate itself), an analysis
   that reported an error, an unknown input value, and the freshness failures
   below. The `collect` steps use `continue-on-error` only so that `gate` can

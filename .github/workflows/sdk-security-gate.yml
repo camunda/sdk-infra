@@ -140,12 +140,17 @@ jobs:
     if: contains(inputs.alert-types, 'dependabot') || contains(inputs.alert-types, 'secret-scanning')
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # A failed collect (runner loss, timeout) is an infrastructure error: it
+    # must not fail the reusable workflow, which callers' publish jobs need.
+    # `gate` reads `completed` to tell a finished collect from a failed one.
+    continue-on-error: true
     permissions:
       contents: read
       id-token: write
     outputs:
       dependabot: ${{ steps.fetch.outputs.dependabot }}
       secret-scanning: ${{ steps.fetch.outputs.secret-scanning }}
+      completed: ${{ steps.fetch.outputs.completed }}
     steps:
       - name: Plan
         id: plan
@@ -313,12 +318,13 @@ jobs:
           {
             echo "dependabot=${dependabot}"
             echo "secret-scanning=${secret_scanning}"
+            echo "completed=true"
           } >> "$GITHUB_OUTPUT"
 
   gate:
     needs: collect
     # Runs even when `collect` is skipped (types not selected) or failed; the
-    # script turns a failed collect into a blocking error.
+    # script reports a failed collect's types as not checked.
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -360,4 +366,5 @@ jobs:
           DEPENDABOT_RESULT: ${{ needs.collect.outputs.dependabot }}
           SECRET_SCANNING_RESULT: ${{ needs.collect.outputs.secret-scanning }}
           COLLECT_RESULT: ${{ needs.collect.result }}
+          COLLECT_COMPLETED: ${{ needs.collect.outputs.completed }}
         run: node .sdk-infra/.github/scripts/security-gate.mjs evaluate
