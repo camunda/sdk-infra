@@ -336,6 +336,29 @@ describe("collectCodeScanning", () => {
     assert.match(r.message, /extraction failed/);
   });
 
+  it("on a timeout with nothing analysed yet, still blocks on a late analysis failure", async () => {
+    let t = 0;
+    const before = [analysis(PREV, "js", 10), analysis(OLDER, "js", -100)];
+    const { api } = fakeApi([before, [analysis(SHA, "js", 35, "extraction failed"), ...before]]);
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 1, api, now: () => (t += 60_000) });
+    assert.equal(r.status, "error");
+    assert.match(r.message, /extraction failed/);
+  });
+
+  it("rechecks a window that reaches every analysis of the commit, not just the first page", async () => {
+    let t = 0;
+    // js analysed the commit; actions timed out, then failed. The failure sits
+    // on page 2, behind 100 newer analyses of other commits.
+    const partial = [analysis(SHA, "js", 30), analysis(PREV, "js", 10), analysis(PREV, "actions", 11)];
+    const filler = Array.from({ length: 99 }, (_, i) => analysis("e".repeat(40), "other", 300 - i));
+    const recheck = [analysis(SHA, "js", 301), ...filler, analysis(SHA, "actions", 31, "extraction failed"), ...partial];
+    const { api, calls } = fakeApi([partial, recheck]);
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 1, api, now: () => (t += 60_000) });
+    assert.ok(calls.some((c) => c.includes("&page=2")));
+    assert.equal(r.status, "error");
+    assert.match(r.message, /extraction failed/);
+  });
+
   it("keeps the alerts it read when the freshness recheck fails", async () => {
     const { api } = fakeApi([done, { ok: false, status: 502, message: "bad gateway" }]);
     const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api });

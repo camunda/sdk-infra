@@ -445,24 +445,31 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
     url: a.html_url,
   }));
 
-  // Alerts listed by ref describe the newest analysis of each category. Checked
-  // after listing, so a push that lands during collection is caught too. On a
-  // timeout this still covers the categories that did analyse the commit, so a
-  // newer commit's analysis cannot stand in for them.
+  // Re-read the analyses after listing alerts, over a window that provably
+  // holds every analysis of the commit (as the wait does), so that:
+  // - an analysis of the commit that failed late (for example the category
+  //   that timed out) still blocks, even if no category completed;
+  // - alerts listed by ref, which describe the newest analysis of each
+  //   category, still describe the commit for every category that analysed it.
+  //   A push that lands during collection is caught too.
+  const after = fetchAnalyses(
+    api, repo, query,
+    (all) => windowIsSufficient(all, sha, notBefore, ancestors) && !movedPast(all, sha, coverage.present).unresolved.length,
+  );
+  if (!after.ok) {
+    // Keep the alerts already read: they still block. Only the freshness
+    // check fails open.
+    const note = `re-reading analyses to confirm the alerts describe ${sha.slice(0, 12)} failed (${after.message}), so freshness was not verified.`;
+    return { status: "ok", message: message ? `${message} Also, ${note}` : note, alerts };
+  }
+  if (after.truncated) {
+    return fail(`the latest ${MAX_ANALYSIS_PAGES * 100} code scanning analyses of ${ref} do not reach back far enough to recheck ${sha}, so its alerts cannot be trusted.`);
+  }
+  const failedLate = analysisCoverage(after.data, sha, ancestorShas).failed;
+  if (failedLate.length) {
+    return fail(`code scanning failed to analyse ${sha} (${failedLate.join("; ")}). Re-run the analysis, then re-run this release.`);
+  }
   if (coverage.present.length) {
-    const after = fetchAnalyses(api, repo, query, (all) => !movedPast(all, sha, coverage.present).unresolved.length);
-    if (!after.ok) {
-      // Keep the alerts already read: they still block. Only the freshness
-      // check fails open.
-      const note = `re-reading analyses to confirm the alerts describe ${sha.slice(0, 12)} failed (${after.message}), so freshness was not verified.`;
-      return { status: "ok", message: message ? `${message} Also, ${note}` : note, alerts };
-    }
-    // An analysis of the commit that failed after the wait (for example the
-    // category that timed out) must still block, as it would have before it.
-    const failedLate = analysisCoverage(after.data, sha, ancestorShas).failed;
-    if (failedLate.length) {
-      return fail(`code scanning failed to analyse ${sha} (${failedLate.join("; ")}). Re-run the analysis, then re-run this release.`);
-    }
     const { moved, unresolved } = movedPast(after.data, sha, coverage.present);
     if (unresolved.length) {
       return fail(`could not establish the latest analysis of ${ref} for ${unresolved.join(", ")}, so its alerts may describe another commit.`);
