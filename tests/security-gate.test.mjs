@@ -326,6 +326,16 @@ describe("collectCodeScanning", () => {
     assert.match(r.message, /moved on to c{12}/);
   });
 
+  it("on a timeout, fails closed when the missing category reports a failed analysis during the recheck", async () => {
+    let t = 0;
+    const partial = [analysis(SHA, "js", 30), analysis(PREV, "js", 10), analysis(PREV, "actions", 11)];
+    const { api } = fakeApi([partial, [analysis(SHA, "actions", 35, "extraction failed"), ...partial]]);
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 1, api, now: () => (t += 60_000) });
+    assert.equal(r.status, "error");
+    assert.notEqual(r.infra, true);
+    assert.match(r.message, /extraction failed/);
+  });
+
   it("keeps the alerts it read when the freshness recheck fails", async () => {
     const { api } = fakeApi([done, { ok: false, status: 502, message: "bad gateway" }]);
     const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api });

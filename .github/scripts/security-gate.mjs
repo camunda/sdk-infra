@@ -457,6 +457,12 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
       const note = `re-reading analyses to confirm the alerts describe ${sha.slice(0, 12)} failed (${after.message}), so freshness was not verified.`;
       return { status: "ok", message: message ? `${message} Also, ${note}` : note, alerts };
     }
+    // An analysis of the commit that failed after the wait (for example the
+    // category that timed out) must still block, as it would have before it.
+    const failedLate = analysisCoverage(after.data, sha, ancestorShas).failed;
+    if (failedLate.length) {
+      return fail(`code scanning failed to analyse ${sha} (${failedLate.join("; ")}). Re-run the analysis, then re-run this release.`);
+    }
     const { moved, unresolved } = movedPast(after.data, sha, coverage.present);
     if (unresolved.length) {
       return fail(`could not establish the latest analysis of ${ref} for ${unresolved.join(", ")}, so its alerts may describe another commit.`);
