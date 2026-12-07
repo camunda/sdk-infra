@@ -161,11 +161,22 @@ describe("evaluate", () => {
     assert.equal(v.blocked, true);
   });
 
-  it("blocks when a result never arrived or the API failed", () => {
+  it("blocks when a result never arrived or a check failed for a non-infrastructure reason", () => {
     assert.equal(evaluate(base, { "code-scanning": ok(), dependabot: ok() }).blocked, true);
-    const v = evaluate(base, { ...clean, dependabot: { status: "error", message: "HTTP 403", alerts: [] } });
+    const v = evaluate(base, { ...clean, "code-scanning": { status: "error", message: "analysis failed", alerts: [] } });
     assert.equal(v.blocked, true);
-    assert.match(v.errors[0], /Dependabot: HTTP 403/);
+    assert.match(v.errors[0], /Code scanning: analysis failed/);
+  });
+
+  it("fails open on infrastructure errors but still blocks on alerts it did read", () => {
+    const down = { status: "error", infra: true, message: "could not mint an App token (Vault: failure)", alerts: [] };
+    const v = evaluate(base, { ...clean, dependabot: down, "secret-scanning": down });
+    assert.equal(v.blocked, false);
+    assert.equal(v.outcome, "passed");
+    assert.equal(v.unchecked.length, 2);
+    assert.match(v.summary, /Not checked \(infrastructure error\)[\s\S]*Vault: failure/);
+    const withAlert = evaluate(base, { ...clean, dependabot: down, "code-scanning": ok([{ number: 22, severity: "high" }]) });
+    assert.equal(withAlert.blocked, true);
   });
 
   it("passes a skipped check with a warning", () => {
@@ -295,12 +306,14 @@ describe("collectCodeScanning", () => {
     assert.match(r.message, /out of memory/);
   });
 
-  it("errors when the analysis does not arrive in time", async () => {
+  it("falls back to the ref's latest analysis when the commit's does not arrive in time", async () => {
     let t = 0;
     const { api } = fakeApi([[analysis(PREV, "js", 10), analysis(OLDER, "js", -100)]]);
     const r = await collectCodeScanning({ ...opts, waitMinutes: 1, api, now: () => (t += 60_000) });
-    assert.equal(r.status, "error");
-    assert.match(r.message, /did not finish analysing/);
+    // The ref's open alerts are still read and can block.
+    assert.equal(r.status, "ok");
+    assert.equal(r.alerts.length, 1);
+    assert.match(r.message, /did not finish analysing[\s\S]*not checked/);
   });
 
   it("reads the latest analysis with a warning when waiting is disabled", async () => {
@@ -317,9 +330,11 @@ describe("collectCodeScanning", () => {
     assert.match(r.message, /set the gate's `ref` input/);
   });
 
-  it("reports other API failures as errors", async () => {
+  it("reports other API failures as infrastructure errors", async () => {
     const { api } = fakeApi([{ ok: false, status: 500, message: "boom" }]);
-    assert.equal((await collectCodeScanning({ ...opts, waitMinutes: 5, api })).status, "error");
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api });
+    assert.equal(r.status, "error");
+    assert.equal(r.infra, true);
   });
 });
 
@@ -352,7 +367,7 @@ describe("evaluate CLI", () => {
     }
   });
 
-  it("blocks when the collect job failed without producing results", () => {
+  it("fails open when the collect job failed without producing results", () => {
     const r = spawnSync(process.execPath, [scriptPath, "evaluate"], {
       encoding: "utf8",
       env: {
@@ -366,7 +381,7 @@ describe("evaluate CLI", () => {
         COLLECT_RESULT: "failure",
       },
     });
-    assert.equal(r.status, 1);
-    assert.match(r.stdout, /collect job finished with 'failure'/);
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.match(r.stdout, /::warning::Not checked \(infrastructure error\): Secret scanning: the collect job finished with 'failure'/);
   });
 });

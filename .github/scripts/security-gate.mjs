@@ -14,9 +14,13 @@
 //                  release must be blocked.
 //
 // A result object has the shape
-//   { status: "ok" | "missing" | "skipped" | "error", message?, alerts: [...] }
+//   { status: "ok" | "missing" | "skipped" | "error", infra?, message?, alerts: [...] }
 // where `missing` means the feature has no data for the ref (for example code
 // scanning was never run on it) and `skipped` means the gate chose not to look.
+// `infra: true` marks an error caused by infrastructure the repo does not
+// control (Vault, the App token, the GitHub API, a CI outage). Those fail open:
+// the type is reported as not checked and does not block, so an outage cannot
+// stop every SDK from releasing. Any other error still blocks.
 //
 // Zero dependencies: only Node built-ins and the `gh` CLI.
 
@@ -213,6 +217,7 @@ export function evaluate(config, results) {
   const warnings = [];
   const rows = [];
   const blocking = [];
+  const unchecked = [];
 
   const mode = (config.mode ?? "").trim().toLowerCase();
   if (!MODES.includes(mode)) errors.push(`Unknown mode '${config.mode}'; expected one of ${MODES.join(", ")}.`);
@@ -237,6 +242,11 @@ export function evaluate(config, results) {
       continue;
     }
     if (result.message && result.status === "ok") warnings.push(`${label}: ${result.message}`);
+    if (result.status === "error" && result.infra) {
+      unchecked.push(`${label}: ${result.message ?? "failed to read alerts"}`);
+      rows.push([label, "not checked (infrastructure error)"]);
+      continue;
+    }
     if (result.status === "error") {
       errors.push(`${label}: ${result.message ?? "failed to read alerts"}`);
       rows.push([label, "error"]);
@@ -296,6 +306,11 @@ export function evaluate(config, results) {
     lines.push(`> This release is blocked. Fix or dismiss the alerts below, or set the \`SECURITY_GATE_OVERRIDE_REASON\` and \`SECURITY_GATE_OVERRIDE_EXPIRES\` repo variables for a hotfix.`);
     lines.push("");
   }
+  if (unchecked.length) {
+    lines.push(`> [!WARNING]`);
+    lines.push(`> Not every alert type could be checked because of an infrastructure error, so those alerts did not block. Check them by hand before relying on this release.`);
+    lines.push("");
+  }
   lines.push("| Check | Result |", "| --- | --- |");
   for (const [label, text] of rows) lines.push(`| ${label} | ${cell(text)} |`);
   lines.push("");
@@ -310,11 +325,14 @@ export function evaluate(config, results) {
   if (errors.length) {
     lines.push("### Errors", "", ...errors.map((e) => `- ${e}`), "");
   }
+  if (unchecked.length) {
+    lines.push("### Not checked (infrastructure error)", "", ...unchecked.map((u) => `- ${u}`), "");
+  }
   if (warnings.length) {
     lines.push("### Warnings", "", ...warnings.map((w) => `- ${w}`), "");
   }
 
-  return { blocked, outcome, errors, warnings, blocking, summary: lines.join("\n") };
+  return { blocked, outcome, errors, warnings, unchecked, blocking, summary: lines.join("\n") };
 }
 
 // --- gh API helpers -------------------------------------------------------
@@ -367,13 +385,14 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
     ? " Code scanning does not analyse tags; set the gate's `ref` input to the branch the tag was cut from."
     : "";
   const fail = (message) => ({ status: "error", message, alerts: [] });
+  const infra = (message) => ({ status: "error", infra: true, message, alerts: [] });
   const deadline = now() + waitMinutes * 60_000;
   const query = `ref=${encodeURIComponent(ref)}`;
 
   // The commit's history, newest first: its ancestors pick the baseline, and
   // its date bounds how far back to page (no analysis of it can be older).
   const history = api([`repos/${repo}/commits?sha=${sha}&per_page=100`]);
-  if (!history.ok) return fail(`reading the history of ${sha} failed: ${history.message}`);
+  if (!history.ok) return infra(`reading the history of ${sha} failed: ${history.message}`);
   const commits = history.data ?? [];
   if (commits[0]?.sha !== sha) return fail(`could not read commit ${sha}.`);
   const ancestors = commits.slice(1).map((c) => ({ sha: c.sha, date: Date.parse(c.commit?.committer?.date) }));
@@ -386,7 +405,7 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
     const res = fetchAnalyses(api, repo, query, (all) => windowIsSufficient(all, sha, notBefore, ancestors));
     if (!res.ok) {
       if (isMissing(res)) return { status: "missing", message: `no code scanning analyses for ${ref} (${res.message}).${tagHint}`, alerts: [] };
-      return fail(`listing analyses failed: ${res.message}`);
+      return infra(`listing analyses failed: ${res.message}`);
     }
     coverage = analysisCoverage(res.data, sha, ancestorShas);
     if (!coverage.hasAny) return { status: "missing", message: `no code scanning analyses for ${ref}.${tagHint}`, alerts: [] };
@@ -406,16 +425,17 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
   let message;
   if (!coverage.complete) {
     const outstanding = coverage.missing.join(", ");
-    if (waitMinutes > 0) {
-      return fail(`code scanning did not finish analysing ${sha} within ${waitMinutes} minutes (outstanding: ${outstanding}), so its alerts would be stale.`);
-    }
-    message = `waiting is disabled and ${sha.slice(0, 12)} has not been analysed by ${outstanding}; alerts reflect the latest analysis of ${ref}.`;
+    // A late analysis is usually a CI outage, so fall back to the ref's latest
+    // analysis rather than block every release until Actions recovers.
+    message = waitMinutes > 0
+      ? `code scanning did not finish analysing ${sha.slice(0, 12)} within ${waitMinutes} minutes (outstanding: ${outstanding}); alerts reflect the latest completed analysis of ${ref}, so findings new in this commit are not checked.`
+      : `waiting is disabled and ${sha.slice(0, 12)} has not been analysed by ${outstanding}; alerts reflect the latest analysis of ${ref}.`;
   }
 
   const res = api(["--paginate", "--slurp", `repos/${repo}/code-scanning/alerts?${query}&state=open&per_page=100`]);
   if (!res.ok) {
     if (isMissing(res)) return { status: "missing", message: `no code scanning alerts for ${ref} (${res.message}).${tagHint}`, alerts: [] };
-    return fail(`listing alerts failed: ${res.message}`);
+    return infra(`listing alerts failed: ${res.message}`);
   }
   const alerts = (res.data ?? []).flat().map((a) => ({
     number: a.number,
@@ -429,7 +449,7 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
   // after listing, so a push that lands during collection is caught too.
   if (coverage.complete) {
     const after = fetchAnalyses(api, repo, query, (all) => !movedPast(all, sha, coverage.present).unresolved.length);
-    if (!after.ok) return fail(`re-reading analyses failed: ${after.message}`);
+    if (!after.ok) return infra(`re-reading analyses failed: ${after.message}`);
     const { moved, unresolved } = movedPast(after.data, sha, coverage.present);
     if (unresolved.length) {
       return fail(`could not establish the latest analysis of ${ref} for ${unresolved.join(", ")}, so its alerts may describe another commit.`);
@@ -485,7 +505,7 @@ async function main(command) {
     // than recording an error, so its types have no trustworthy result.
     if (env.COLLECT_RESULT && !["success", "skipped"].includes(env.COLLECT_RESULT)) {
       for (const type of ["dependabot", "secret-scanning"]) {
-        results[type] ??= { status: "error", message: `the collect job finished with '${env.COLLECT_RESULT}'.`, alerts: [] };
+        results[type] ??= { status: "error", infra: true, message: `the collect job finished with '${env.COLLECT_RESULT}'.`, alerts: [] };
       }
     }
     const verdict = evaluate(
@@ -507,6 +527,7 @@ async function main(command) {
     const level = verdict.blocked ? "error" : "warning";
     for (const e of verdict.errors) console.log(`::${level}::${e}`);
     for (const a of verdict.blocking) console.log(`::${level}::${TYPE_LABELS[a.type]} alert #${a.number} (${a.severity ?? "secret"}): ${describeAlert(a.type, a)} ${a.url ?? ""}`);
+    for (const u of verdict.unchecked) console.log(`::warning::Not checked (infrastructure error): ${u}`);
     for (const w of verdict.warnings) console.log(`::warning::${w}`);
     console.log(`Security gate ${verdict.outcome}.`);
     return verdict.blocked ? 1 : 0;

@@ -104,8 +104,9 @@ on:
       code-scanning-wait-minutes:
         description: >-
           How long to wait for code scanning to analyse `sha` (capped at 45).
-          Timing out blocks the release. 0 disables waiting and reads the latest
-          analysis of the ref.
+          On a timeout the gate warns and checks the ref's latest completed
+          analysis instead. 0 disables waiting and reads the latest analysis of
+          the ref.
         required: false
         default: 20
         type: number
@@ -242,6 +243,11 @@ jobs:
             jq -cn --arg status "$1" --arg message "$2" --argjson alerts "${3:-[]}" \
               '{status: $status, alerts: $alerts} + (if $message == "" then {} else {message: $message} end)'
           }
+          # Vault, App token and API failures are infrastructure errors: the
+          # gate reports the type as not checked instead of blocking.
+          infra_error() {
+            jq -cn --arg message "$1" '{status: "error", infra: true, message: $message, alerts: []}'
+          }
 
           # Prints the slurped pages on success, or the API's error message.
           list() {
@@ -266,7 +272,7 @@ jobs:
             skip) dependabot=$(result skipped "Dependabot alerts only describe the default branch (${DEFAULT_BRANCH}), not ${REF}; not checked.") ;;
             *)
               if [ -n "$token_problem" ]; then
-                dependabot=$(result error "$token_problem")
+                dependabot=$(infra_error "$token_problem")
               elif body=$(list "repos/${GITHUB_REPOSITORY}/dependabot/alerts?state=open&per_page=100"); then
                 alerts=$(jq -c 'add // [] | map({
                     number,
@@ -278,7 +284,7 @@ jobs:
                     url: .html_url})' <<<"$body")
                 dependabot=$(result ok "" "$alerts")
               else
-                dependabot=$(result error "listing Dependabot alerts failed: ${body}")
+                dependabot=$(infra_error "listing Dependabot alerts failed: ${body}")
               fi
               ;;
           esac
@@ -287,7 +293,7 @@ jobs:
             off) secret_scanning="" ;;
             *)
               if [ -n "$token_problem" ]; then
-                secret_scanning=$(result error "$token_problem")
+                secret_scanning=$(infra_error "$token_problem")
               # hide_secret keeps the leaked value out of the response, and so
               # out of the job outputs and logs.
               elif body=$(list "repos/${GITHUB_REPOSITORY}/secret-scanning/alerts?state=open&per_page=100&hide_secret=true"); then
@@ -297,7 +303,7 @@ jobs:
                     url: .html_url})' <<<"$body")
                 secret_scanning=$(result ok "" "$alerts")
               else
-                secret_scanning=$(result error "listing secret scanning alerts failed: ${body}")
+                secret_scanning=$(infra_error "listing secret scanning alerts failed: ${body}")
               fi
               ;;
           esac
