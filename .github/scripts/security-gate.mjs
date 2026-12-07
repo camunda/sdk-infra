@@ -372,7 +372,8 @@ function fetchAnalyses(api, repo, query, enough) {
   const all = [];
   for (let page = 1; page <= MAX_ANALYSIS_PAGES; page++) {
     const res = api([`repos/${repo}/code-scanning/analyses?${query}&${ANALYSES_ORDER}&page=${page}`]);
-    if (!res.ok) return res;
+    // Keep the pages already read, so a failure they show still counts.
+    if (!res.ok) return { ...res, data: all };
     const items = res.data ?? [];
     all.push(...items);
     if (items.length < 100 || enough(all)) return { ok: true, data: all };
@@ -400,18 +401,23 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
   const committed = Date.parse(commits[0].commit?.committer?.date);
   const notBefore = Number.isFinite(committed) ? committed - CLOCK_SKEW_MS : -Infinity;
 
+  // A failed analysis of the commit blocks whenever it is seen, including on
+  // pages read before an API error that otherwise fails open.
+  const failedIn = (analyses) => analysisCoverage(analyses ?? [], sha, ancestorShas).failed;
+  const failedMessage = (failed) => `code scanning failed to analyse ${sha} (${failed.join("; ")}). Re-run the analysis, then re-run this release.`;
+
   let coverage;
   for (;;) {
     const res = fetchAnalyses(api, repo, query, (all) => windowIsSufficient(all, sha, notBefore, ancestors));
     if (!res.ok) {
       if (isMissing(res)) return { status: "missing", message: `no code scanning analyses for ${ref} (${res.message}).${tagHint}`, alerts: [] };
+      const seen = failedIn(res.data);
+      if (seen.length) return fail(failedMessage(seen));
       return infra(`listing analyses failed: ${res.message}`);
     }
     coverage = analysisCoverage(res.data, sha, ancestorShas);
     if (!coverage.hasAny) return { status: "missing", message: `no code scanning analyses for ${ref}.${tagHint}`, alerts: [] };
-    if (coverage.failed.length) {
-      return fail(`code scanning failed to analyse ${sha} (${coverage.failed.join("; ")}). Re-run the analysis, then re-run this release.`);
-    }
+    if (coverage.failed.length) return fail(failedMessage(coverage.failed));
     // Coverage computed from a window that hit the page cap is unproven.
     if (res.truncated) {
       return fail(`the latest ${MAX_ANALYSIS_PAGES * 100} code scanning analyses of ${ref} do not reach back far enough to prove which categories must analyse ${sha}, so its alerts cannot be checked.`);
@@ -454,9 +460,12 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
   //   A push that lands during collection is caught too.
   const after = fetchAnalyses(
     api, repo, query,
-    (all) => windowIsSufficient(all, sha, notBefore, ancestors) && !movedPast(all, sha, coverage.present).unresolved.length,
+    (all) => windowIsSufficient(all, sha, notBefore, ancestors)
+      && !movedPast(all, sha, [...new Set([...coverage.present, ...analysisCoverage(all, sha, ancestorShas).present])]).unresolved.length,
   );
   if (!after.ok) {
+    const seen = failedIn(after.data);
+    if (seen.length) return fail(failedMessage(seen));
     // Keep the alerts already read: they still block. Only the freshness
     // check fails open.
     const note = `re-reading analyses to confirm the alerts describe ${sha.slice(0, 12)} failed (${after.message}), so freshness was not verified.`;
@@ -465,12 +474,13 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
   if (after.truncated) {
     return fail(`the latest ${MAX_ANALYSIS_PAGES * 100} code scanning analyses of ${ref} do not reach back far enough to recheck ${sha}, so its alerts cannot be trusted.`);
   }
-  const failedLate = analysisCoverage(after.data, sha, ancestorShas).failed;
-  if (failedLate.length) {
-    return fail(`code scanning failed to analyse ${sha} (${failedLate.join("; ")}). Re-run the analysis, then re-run this release.`);
-  }
-  if (coverage.present.length) {
-    const { moved, unresolved } = movedPast(after.data, sha, coverage.present);
+  const late = analysisCoverage(after.data, sha, ancestorShas);
+  if (late.failed.length) return fail(failedMessage(late.failed));
+  // Categories that analysed the commit only after the wait count too: if one
+  // has since moved on, its alerts describe another commit.
+  const analysed = [...new Set([...coverage.present, ...late.present])];
+  if (analysed.length) {
+    const { moved, unresolved } = movedPast(after.data, sha, analysed);
     if (unresolved.length) {
       return fail(`could not establish the latest analysis of ${ref} for ${unresolved.join(", ")}, so its alerts may describe another commit.`);
     }

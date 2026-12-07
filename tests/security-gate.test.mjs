@@ -359,6 +359,35 @@ describe("collectCodeScanning", () => {
     assert.match(r.message, /extraction failed/);
   });
 
+  it("blocks on a failed analysis seen on a page read before an API error", async () => {
+    // Page 1 shows the commit's failed analysis; page 2 errors.
+    const page1 = [analysis(SHA, "js", 30, "extraction failed"), ...Array.from({ length: 99 }, (_, i) => analysis(NEXT, "other", 200 - i))];
+    const calls = [];
+    const api = (args) => {
+      const path = args.at(-1);
+      calls.push(path);
+      if (path.includes("/commits?")) return { ok: true, data: [SHA, ...HISTORY].map((sha) => ({ sha, commit: at(DATES[sha]) })) };
+      if (/[?&]page=2/.test(path)) return { ok: false, status: 502, message: "bad gateway" };
+      return { ok: true, data: page1 };
+    };
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api });
+    assert.equal(r.status, "error");
+    assert.notEqual(r.infra, true);
+    assert.match(r.message, /extraction failed/);
+  });
+
+  it("on a timeout, fails closed when a category that finished late has moved on", async () => {
+    let t = 0;
+    // js analysed the commit in time; actions finished during alert listing
+    // and was then superseded by a newer commit.
+    const partial = [analysis(SHA, "js", 30), analysis(PREV, "js", 10), analysis(PREV, "actions", 11)];
+    const recheck = [analysis(NEXT, "actions", 40), analysis(SHA, "actions", 35), ...partial];
+    const { api } = fakeApi([partial, recheck]);
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 1, api, now: () => (t += 60_000) });
+    assert.equal(r.status, "error");
+    assert.match(r.message, /moved on to c{12}/);
+  });
+
   it("keeps the alerts it read when the freshness recheck fails", async () => {
     const { api } = fakeApi([done, { ok: false, status: 502, message: "bad gateway" }]);
     const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api });
