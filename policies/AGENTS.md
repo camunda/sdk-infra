@@ -108,6 +108,15 @@ Code blocks in `README.md` are **injected from compilable example files** — do
 
 When an ergonomic helper method exists for a generated operation, the `operation-map.json` entry **must** point to the helper — not to the raw generated method. Users should see the best developer experience by default.
 
+## Hand-written surfaces derive from generated request types
+
+Ergonomic surfaces that end in a spec operation must not copy the operation's request fields by hand. A hand-picked subset silently drops fields, and nothing notices when the spec adds one. (An audit found exactly this in most SDKs: job-failure exceptions and actions without `variables`, fail paths that drop back-off, a legacy `job.fail` that drops variables.)
+
+- An ergonomic surface that ends in a spec operation (an exception or action a handler throws or returns, a `job.*` helper, a convenience method) **must carry the operation's generated request type**, or a generated options type derived from it, rather than hand-picked fields. The runtime injects only what it owns (for example `jobLeaseToken`).
+- Where the language makes that impractical, the surface **must have a spec-driven test** that populates every request-body property from the spec and asserts that the outgoing request carries all of them, so a new spec field fails the test until the surface handles it.
+- A transport that cannot carry a property (for example a streaming protocol) **must reject it loudly** (an error naming the property), never drop it silently.
+- Register each new hand-written surface in the surface manifest of the conformance harness (https://github.com/camunda/camunda-sdk-conformance-test).
+
 ## Opening issues
 
 Issues feed the SDK defect metrics (https://camunda.github.io/sdk-quality-metrics/): where defects are caught, what escapes to users, and how long defects live. In the browser, use the issue forms. Over the API (`gh issue create`, REST, MCP), either set the labels directly or put these lines in the issue body; the `sdk-issue-labels.yml` workflow turns them into labels:
