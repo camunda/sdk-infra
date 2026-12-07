@@ -256,13 +256,18 @@ jobs:
 
           # Prints the slurped pages on success, or the API's error message.
           list() {
-            local out err message
+            local out err message status
             err=$(mktemp)
-            if out=$(gh api --paginate --slurp "$1" 2>"$err"); then
+            # Bounded, so a stalled listing is an infrastructure error for that
+            # alert type rather than a job timeout that loses every result.
+            out=$(timeout "${LIST_TIMEOUT:-180}" gh api --paginate --slurp "$1" 2>"$err")
+            status=$?
+            if [ "$status" -eq 0 ]; then
               printf '%s' "$out"
               return 0
             fi
             message=$(jq -r 'if type == "array" then .[0] else . end | .message? // empty' <<<"$out" 2>/dev/null || true)
+            [ "$status" -eq 124 ] && message="timed out after ${LIST_TIMEOUT:-180} seconds"
             printf '%s' "${message:-$(cat "$err")}"
             return 1
           }
@@ -294,6 +299,9 @@ jobs:
               ;;
           esac
 
+          # Written now, so a later failure cannot discard a result already read.
+          echo "dependabot=${dependabot}" >> "$GITHUB_OUTPUT"
+
           case "$SECRET_SCANNING" in
             off) secret_scanning="" ;;
             *)
@@ -316,7 +324,6 @@ jobs:
           echo "Dependabot: ${dependabot:-not checked}"
           echo "Secret scanning: ${secret_scanning:-not checked}"
           {
-            echo "dependabot=${dependabot}"
             echo "secret-scanning=${secret_scanning}"
             echo "completed=true"
           } >> "$GITHUB_OUTPUT"

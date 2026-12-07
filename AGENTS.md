@@ -157,6 +157,9 @@ publish job `needs`. The points below are deliberate:
   cannot stop every SDK from releasing. Alerts the gate did read still block.
   `collect` has job-level `continue-on-error`, so its failure cannot fail the
   reusable workflow; its `completed` output tells `gate` whether it finished.
+  It writes the Dependabot result before listing secret scanning, and bounds
+  each listing at 180 seconds, so a stall in one type cannot discard the
+  other's alerts.
   A code scanning timeout falls back to the ref's latest completed analysis,
   so its open alerts still block, but findings new in the published commit
   are not checked; the categories that did analyse it are still checked for
