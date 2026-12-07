@@ -388,6 +388,23 @@ describe("collectCodeScanning", () => {
     assert.match(r.message, /moved on to c{12}/);
   });
 
+  it("blocks on a moved ref seen on a recheck page read before an API error", async () => {
+    let poll = 0;
+    const page1 = [analysis(NEXT, "js", 40), ...Array.from({ length: 99 }, (_, i) => analysis("e".repeat(40), "other", 39 - i * 0.1))];
+    const api = (args) => {
+      const path = args.at(-1);
+      if (path.includes("/commits?")) return { ok: true, data: [SHA, ...HISTORY].map((sha) => ({ sha, commit: at(DATES[sha]) })) };
+      if (path.includes("/alerts")) return { ok: true, data: alertsPage };
+      if (/[?&]page=1(&|$)/.test(path)) poll += 1;
+      if (poll === 1) return { ok: true, data: done };
+      if (/[?&]page=2/.test(path)) return { ok: false, status: 502, message: "bad gateway" };
+      return { ok: true, data: page1 };
+    };
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api });
+    assert.equal(r.status, "error");
+    assert.match(r.message, /moved on to c{12}/);
+  });
+
   it("keeps the alerts it read when the freshness recheck fails", async () => {
     const { api } = fakeApi([done, { ok: false, status: 502, message: "bad gateway" }]);
     const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api });

@@ -463,9 +463,14 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
     (all) => windowIsSufficient(all, sha, notBefore, ancestors)
       && !movedPast(all, sha, [...new Set([...coverage.present, ...analysisCoverage(all, sha, ancestorShas).present])]).unresolved.length,
   );
+  const movedText = (moved) => `${ref} has moved on to ${moved.slice(0, 12)}, so its open alerts describe that commit rather than ${sha.slice(0, 12)}.`;
   if (!after.ok) {
+    // What the pages read before the error prove still counts.
     const seen = failedIn(after.data);
     if (seen.length) return fail(failedMessage(seen));
+    const partial = analysisCoverage(after.data ?? [], sha, ancestorShas);
+    const { moved } = movedPast(after.data ?? [], sha, [...new Set([...coverage.present, ...partial.present])]);
+    if (moved && waitMinutes > 0) return fail(`${movedText(moved)} Re-run the release from the latest commit, or use the override.`);
     // Keep the alerts already read: they still block. Only the freshness
     // check fails open.
     const note = `re-reading analyses to confirm the alerts describe ${sha.slice(0, 12)} failed (${after.message}), so freshness was not verified.`;
@@ -485,7 +490,7 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
       return fail(`could not establish the latest analysis of ${ref} for ${unresolved.join(", ")}, so its alerts may describe another commit.`);
     }
     if (moved) {
-      const text = `${ref} has moved on to ${moved.slice(0, 12)}, so its open alerts describe that commit rather than ${sha.slice(0, 12)}.`;
+      const text = movedText(moved);
       if (waitMinutes > 0) return fail(`${text} Re-run the release from the latest commit, or use the override.`);
       message = message ? `${message} ${text}` : text;
     }
