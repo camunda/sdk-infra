@@ -88,6 +88,14 @@ on:
         required: false
         default: 'high'
         type: string
+      dependabot-scopes:
+        description: >-
+          Dependency scopes whose Dependabot alerts can block: runtime,
+          development, or both. Alerts in other scopes are listed but do not
+          block. An alert with no scope counts as runtime.
+        required: false
+        default: 'runtime'
+        type: string
       mode:
         description: >-
           enforce: findings and gate errors fail the job. report: they are
@@ -290,6 +298,7 @@ jobs:
                     package: .dependency.package.name,
                     ecosystem: .dependency.package.ecosystem,
                     manifest: .dependency.manifest_path,
+                    scope: .dependency.scope,
                     ghsa: .security_advisory.ghsa_id,
                     url: .html_url})' <<<"$body")
                 dependabot=$(result ok "" "$alerts")
@@ -367,6 +376,7 @@ jobs:
           THRESHOLD: ${{ inputs.severity-threshold }}
           ALERT_TYPES: ${{ inputs.alert-types }}
           ON_MISSING_CODE_SCANNING: ${{ inputs.on-missing-code-scanning }}
+          DEPENDABOT_SCOPES: ${{ inputs.dependabot-scopes }}
           OVERRIDE_REASON: ${{ inputs.override-reason }}
           OVERRIDE_EXPIRES: ${{ inputs.override-expires }}
           CODE_SCANNING_FILE: ${{ runner.temp }}/code-scanning.json
