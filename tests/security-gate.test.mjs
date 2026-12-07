@@ -209,6 +209,28 @@ describe("evaluate", () => {
     assert.equal(expired.blocked, true);
   });
 
+  it("blocks only on runtime-scope Dependabot alerts by default, and lists the rest", () => {
+    const dev = { number: 50, severity: "high", package: "tar", scope: "development" };
+    const v = evaluate(base, { ...clean, dependabot: ok([dev]) });
+    assert.equal(v.blocked, false);
+    assert.match(v.summary, /1 in development scope \(not blocking\)/);
+    assert.match(v.warnings.join("\n"), /development dependencies, so they do not block: #50 tar/);
+    // A runtime alert, or one with no or an unknown scope, still blocks.
+    for (const scope of ["runtime", undefined, null, "something-new"]) {
+      assert.equal(evaluate(base, { ...clean, dependabot: ok([{ number: 51, severity: "high", scope }]) }).blocked, true, String(scope));
+    }
+  });
+
+  it("blocks on development-scope alerts when dependabot-scopes includes development", () => {
+    const dev = ok([{ number: 50, severity: "critical", package: "tar", scope: "development" }]);
+    assert.equal(evaluate({ ...base, dependabotScopes: "runtime, development" }, { ...clean, dependabot: dev }).blocked, true);
+  });
+
+  it("fails closed on invalid dependabot-scopes", () => {
+    assert.equal(evaluate({ ...base, dependabotScopes: "runtim" }, clean).blocked, true);
+    assert.equal(evaluate({ ...base, dependabotScopes: " " }, clean).blocked, true);
+  });
+
   it("fails closed on invalid configuration", () => {
     assert.equal(evaluate({ ...base, mode: "reprot" }, clean).blocked, true);
     assert.equal(evaluate({ ...base, threshold: "severe" }, clean).blocked, true);

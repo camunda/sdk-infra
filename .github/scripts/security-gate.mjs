@@ -32,6 +32,7 @@ export const ALERT_TYPES = ["code-scanning", "dependabot", "secret-scanning"];
 export const SEVERITIES = ["low", "medium", "high", "critical"];
 export const MODES = ["enforce", "report"];
 export const MISSING_POLICIES = ["fail", "warn", "pass"];
+export const DEPENDABOT_SCOPES = ["runtime", "development"];
 export const MAX_OVERRIDE_DAYS = 30;
 // Stays under the gate job's fixed timeout-minutes; expressions cannot do
 // arithmetic, so the timeout cannot be derived from the input.
@@ -50,6 +51,27 @@ export function normalizeRef(ref) {
 }
 
 /** Parses a comma/space/newline separated list. Returns { types, unknown }. */
+/** Parses `dependabot-scopes`, the dependency scopes whose alerts can block. */
+export function parseDependabotScopes(value) {
+  const items = (value ?? "")
+    .split(/[\s,]+/)
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  return {
+    scopes: DEPENDABOT_SCOPES.filter((s) => items.includes(s)),
+    unknown: items.filter((s) => !DEPENDABOT_SCOPES.includes(s)),
+  };
+}
+
+/**
+ * A Dependabot alert's scope as the gate counts it. Anything but an explicit
+ * `development` counts as runtime, so a missing or new scope value still
+ * blocks.
+ */
+export function alertScope(alert) {
+  return alert.scope === "development" ? "development" : "runtime";
+}
+
 export function parseAlertTypes(value) {
   const items = (value ?? "")
     .split(/[\s,]+/)
@@ -226,6 +248,13 @@ export function evaluate(config, results) {
   const onMissing = (config.onMissingCodeScanning ?? "").trim().toLowerCase();
   if (!MISSING_POLICIES.includes(onMissing)) errors.push(`Unknown on-missing-code-scanning '${config.onMissingCodeScanning}'; expected one of ${MISSING_POLICIES.join(", ")}.`);
 
+  // Development-scope alerts are build and release tooling, not shipped code
+  // (for example the copy of tar bundled inside npm, which no override can
+  // reach). By default only runtime alerts block.
+  const depScopes = parseDependabotScopes(config.dependabotScopes ?? "runtime");
+  if (depScopes.unknown.length) errors.push(`Unknown dependabot-scopes: ${depScopes.unknown.join(", ")}. Expected any of ${DEPENDABOT_SCOPES.join(", ")}.`);
+  if (!depScopes.scopes.length && !depScopes.unknown.length) errors.push("dependabot-scopes selects no scopes, so no Dependabot alert could block.");
+
   const { types, unknown } = parseAlertTypes(config.alertTypes);
   if (unknown.length) errors.push(`Unknown alert-types: ${unknown.join(", ")}. Expected any of ${ALERT_TYPES.join(", ")}.`);
   if (!types.length) errors.push("alert-types selects no alert types, so the gate would check nothing.");
@@ -269,11 +298,25 @@ export function evaluate(config, results) {
       }
       continue;
     }
-    const split = classifyAlerts(type, result.alerts ?? [], threshold || "high");
+    let alerts = result.alerts ?? [];
+    let excluded = [];
+    if (type === "dependabot") {
+      excluded = alerts.filter((a) => !depScopes.scopes.includes(alertScope(a)));
+      alerts = alerts.filter((a) => depScopes.scopes.includes(alertScope(a)));
+    }
+    const split = classifyAlerts(type, alerts, threshold || "high");
     for (const alert of split.blocking) blocking.push({ type, ...alert });
     const parts = [`${split.blocking.length} blocking`];
     if (type !== "secret-scanning") parts.push(`${split.below.length} below threshold`);
     if (split.unrated.length) parts.push(`${split.unrated.length} without a security severity`);
+    if (excluded.length) {
+      const scopes = [...new Set(excluded.map(alertScope))].join(", ");
+      parts.push(`${excluded.length} in ${scopes} scope (not blocking)`);
+      const atThreshold = classifyAlerts(type, excluded, threshold || "high").blocking;
+      if (atThreshold.length) {
+        warnings.push(`Dependabot: ${atThreshold.length} alert(s) at or above ${threshold} only affect ${scopes} dependencies, so they do not block: ${atThreshold.map((a) => `#${a.number} ${describeAlert(type, a)}`).join("; ")}.`);
+      }
+    }
     rows.push([label, parts.join(", ")]);
   }
 
@@ -553,6 +596,7 @@ async function main(command) {
         threshold: env.THRESHOLD,
         alertTypes: env.ALERT_TYPES,
         onMissingCodeScanning: env.ON_MISSING_CODE_SCANNING,
+        dependabotScopes: env.DEPENDABOT_SCOPES,
         overrideReason: env.OVERRIDE_REASON,
         overrideExpires: env.OVERRIDE_EXPIRES,
         ref: normalizeRef(env.REF),
