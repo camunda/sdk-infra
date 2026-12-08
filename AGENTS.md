@@ -28,8 +28,8 @@ Downstream consumers — changes here affect all of them, so test thoroughly:
 > [!NOTE]
 > The Java SDK is **not** yet wired into `sdk-detect-new-ops.yml`. That workflow fetches each
 > SDK's `examples/operation-map.json` from `raw.githubusercontent.com` using `github.token`,
-> which is scoped to sdk-infra and cannot read another repo that is not public. The other five
-> SDKs are public; the Java repo is currently `INTERNAL`, so its fetch would 404 and, because
+> which is scoped to sdk-infra and cannot read another repo that is not public. The SDKs it
+> covers (JS, Python, C#, Go, Rust, PHP and D) are public; the Java repo is currently `INTERNAL`, so its fetch would 404 and, because
 > the loop is `set -euo pipefail`, take down coverage detection for every SDK. Add Java to that
 > workflow once the repo is public, or move the fetch to the App token.
 
