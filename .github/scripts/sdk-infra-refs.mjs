@@ -14,10 +14,11 @@ import { join, relative } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 // Only `uses:` lines, so mentions in `run:` scripts, inputs and comments stay put.
-const USES = /^(\s*(?:-\s+)?uses:\s*)(["']?)(camunda\/sdk-infra\/[^@\s"'#]+)@[^\s"'#]+\2(?:\s+#.*)?$/i;
+const USES = /^(\s*(?:-\s+)?uses:\s*)(["']?)(camunda\/sdk-infra\/[^@\s"'#]+)@[^\s"'#]+\2(?:\s+#.*)?\s*$/i;
 // A key whose value is a block scalar (`run: |`, `script: >-`, ...). Its content is
-// every following line indented deeper than the key, plus blank lines.
-const BLOCK = /^(\s*)(?:-\s+)?[^\s#][^:#]*:\s*[|>][0-9+-]*\s*(?:#.*)?$/;
+// every following line indented deeper than the key, plus blank lines. Group 1 runs
+// up to the key, so on a `- key: |` item it covers the dash and its spaces too.
+const BLOCK = /^(\s*(?:-\s+)?)[^\s#][^:#]*:\s*[|>][0-9+-]*\s*(?:#.*)?$/;
 
 export function rewriteRefs(text, sha, label) {
   if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error(`expected a full 40-character commit sha, got "${sha}"`);
@@ -32,8 +33,8 @@ export function rewriteRefs(text, sha, label) {
     }
     const block = BLOCK.exec(body);
     if (block) {
-      // A `- key: |` item's content is indented past the dash, not just the key.
-      blockIndent = block[1].length + (/^\s*-\s/.test(body) ? 1 : 0);
+      // The key's column, so a sibling key on the same item ends the block.
+      blockIndent = block[1].length;
       return line;
     }
     const m = USES.exec(body);

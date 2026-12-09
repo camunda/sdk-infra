@@ -66,6 +66,27 @@ test('leaves uses: text inside block scalars alone', () => {
   assert.equal(lines[10], `      - uses: camunda/sdk-infra/actions/stop-camunda@${SHA} # v1`);
 });
 
+test('rewrites refs with trailing whitespace', () => {
+  const { text, changed } = rewriteRefs('      - uses: camunda/sdk-infra/actions/start-camunda@v1  ', SHA, 'v1');
+  assert.equal(changed, 1);
+  assert.equal(text, `      - uses: camunda/sdk-infra/actions/start-camunda@${SHA} # v1`);
+});
+
+test('a sibling key ends a block scalar opened on a list item', () => {
+  const input = [
+    '      - name: |',
+    '          Start the stack',
+    '        uses: camunda/sdk-infra/actions/start-camunda@v1',
+    '      -   run: |',
+    '            uses: camunda/sdk-infra/actions/x@v1',
+    '          uses: camunda/sdk-infra/actions/stop-camunda@v1',
+  ].join('\n');
+  const lines = rewriteRefs(input, SHA, 'v1').text.split('\n');
+  assert.equal(lines[2], `        uses: camunda/sdk-infra/actions/start-camunda@${SHA} # v1`);
+  assert.equal(lines[4], input.split('\n')[4]);
+  assert.equal(lines[5], `          uses: camunda/sdk-infra/actions/stop-camunda@${SHA} # v1`);
+});
+
 test('is idempotent and keeps CRLF line endings', () => {
   const pinned = `    uses: camunda/sdk-infra/.github/workflows/sdk-commitlint.yml@${SHA} # v1\r\n`;
   assert.deepEqual(rewriteRefs(pinned, SHA, 'v1'), { text: pinned, changed: 0 });
