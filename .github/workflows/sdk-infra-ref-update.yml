@@ -186,10 +186,20 @@ jobs:
             fi
             mapfile -t changed < <(printf '%s' "$rewritten" | sed '/^$/d')
             # --head matches the branch name only, so a fork PR with the same name would
-            # match too. Only touch our own PR: same repo, opened by the App.
-            open=$(gh pr list --repo "$REPO" --head "$head" --base "$base" --state open \
-              --json number,isCrossRepository,author \
-              --jq '[.[] | select(.isCrossRepository | not) | select(.author.login == "app/camunda-sdk-automation")][0].number // ""')
+            # match too. Only touch our own PR: same repo, opened by the App. Any other
+            # open same-repo PR on this branch (any base) means someone else is using
+            # it, so the branch is left alone rather than force-pushed over.
+            prs=$(gh pr list --repo "$REPO" --head "$head" --state open \
+              --json number,baseRefName,isCrossRepository,author \
+              --jq '[.[] | select(.isCrossRepository | not)]')
+            others=$(jq -r '[.[] | select(.author.login != "app/camunda-sdk-automation") | "#\(.number)"] | join(" ")' <<<"$prs")
+            if [ -n "$others" ]; then
+              echo "::error::${REPO}: ${head} is the head of ${others}, which camunda-sdk-automation did not open; not touching it."
+              failed=1
+              echo "::endgroup::"
+              continue
+            fi
+            open=$(jq -r --arg base "$base" '[.[] | select(.author.login == "app/camunda-sdk-automation") | select(.baseRefName == $base)][0].number // ""' <<<"$prs")
 
             if [ "${#changed[@]}" -eq 0 ]; then
               echo "Already at ${short}."
