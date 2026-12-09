@@ -103,6 +103,7 @@ The currently promoted stable major is set via the `CAMUNDA_SDK_CURRENT_STABLE_M
 | `sdk-slack-notify.yml` | Send a Slack notification when a release/publish workflow fails (requires `SLACK_SDK_ALERTS` repo secret) |
 | `sdk-slack-community-notify.yml` | Notify Slack about community issues/PRs and dependency-bot PRs. With `slack-bot-token` + `slack-channel-id` it posts via `chat.postMessage`, records the message reference on the PR, and adds a `:white_check_mark:` reaction when that PR is merged; falls back to the incoming webhook (no reaction) when no bot token is set. Issues are handled on `issues: opened`; PRs by a `schedule` sweep (`sweep` job, logic in `.github/scripts/community-notify-sweep.mjs`), because GitHub's default policy blocks `pull_request_target` in public repos and fork PRs get no secrets on `pull_request`. The sweep announces PRs opened in the last `lookback-hours` (default 48) that have no trusted `github-actions[bot]` marker comment, and reacts for PRs merged in that window. Callers must grant `contents: read` (the sweep checks out sdk-infra), `issues: write`, `pull-requests: write` and `id-token: write` (Vault JWT login with the `vault-jwt-*` secrets), and run sweeps in one concurrency group |
 | `sdk-issue-labels.yml` | Label issues from the issue form and from `Type:` / `Found-by:` / `Affects:` / `Severity:` lines, so issues opened by people and by agents over the API are labelled alike. Rules in `scripts/issue-triage.mjs`; flags incomplete bugs with `needs-triage` and one comment. Callers must grant `issues: write` |
+| `sdk-infra-ref-update.yml` | After each Release run on `main`, pin every `camunda/sdk-infra` ref on the SDKs' `main` and `stable/*` branches to the commit `v1` points to, and open or update one auto-merging PR per branch (rewrite in `.github/scripts/sdk-infra-refs.mjs`). Runs nothing from the SDK repos. Needs the App's `workflows` permission. Not callable |
 | `sdk-backport.yml` | Backport a merged PR to `stable/N` (label `backport stable/N` or `/backport` comment) with korthout/backport-action as `camunda-sdk-automation`, then regenerate the generated paths on each backport branch from the target branch. Per-repo `.github/backport.yml` (rules in `scripts/backport-config.mjs`, schema `schema/backport.schema.json`) and optional `.github/actions/codegen-setup`, both read from the target branch. The generator runs in a credential-less job; optional `post-cherry-pick` adapts hand-written code in a separate commit confined to files the backport changes; conflict commits are reworded to the source PR title; `publish` pushes only a verified fast-forward of those commits. Callers must grant `contents: read`, `id-token: write`, `pull-requests: write` |
 
 #### Composite actions
@@ -117,8 +118,9 @@ The currently promoted stable major is set via the `CAMUNDA_SDK_CURRENT_STABLE_M
 
 #### What the `camunda-sdk-automation` App can do
 
-The installation grants **read** on members and metadata, and **read/write** on
-contents, issues and pull requests. Notably there is **no `actions` permission at
+The installation grants **read** on members, metadata, Dependabot alerts and
+secret scanning alerts, and **read/write** on contents, issues and pull requests.
+Notably there is **no `actions` permission at
 all**, so an App-token step cannot trigger a workflow, re-run a job, or even read
 another repo's run history.
 
@@ -134,11 +136,10 @@ check this list — and prefer passing `permission-<name>` to
 `actions/create-github-app-token`, which fails loudly at mint time instead of
 leaving a 403 to surface from the call itself.
 
-`sdk-security-gate.yml` needs two read permissions the installation does not
-have yet: **Dependabot alerts** (`vulnerability_alerts`) and **secret scanning
-alerts**. Until they are granted, its `dependabot` and `secret-scanning` checks
-fail at mint time, which blocks an enforcing gate. Pass
-`alert-types: code-scanning` (or `mode: report`) in the meantime.
+`sdk-infra-ref-update.yml` needs **`workflows: write`**, which the installation
+does not have yet: GitHub refuses an App push that changes `.github/workflows/`
+without it. Until it is granted, that workflow fails at mint time and the SDKs'
+sdk-infra pins are updated by hand.
 
 #### The security gate
 
@@ -297,7 +298,9 @@ Most of this repo is embedded bash inside reusable workflows that five SDK repos
 This repo uses two versioning schemes:
 
 - **npm package**: Automated via [semantic-release](https://github.com/semantic-release/semantic-release) on the `main` branch. The version in `package.json` is `0.0.0-semantic-release` (sentinel — never edit manually).
-- **GitHub refs**: The moving major tag `v1` only. SDK repos pin to it (`@v1`). The `Release` workflow moves it to every commit that lands on `main`, as a step after semantic-release, so a merge reaches consumers without a manual follow-up.
+- **GitHub refs**: The moving major tag `v1` only. The `Release` workflow moves it to every commit that lands on `main`, as a step after semantic-release. SDK repos pin `uses: camunda/sdk-infra/...` to the commit `v1` points to (`@<sha> # v1`), because the org requires actions to be pinned to a full commit SHA. After each Release run, `sdk-infra-ref-update.yml` opens one PR per SDK branch (`main` and `stable/*`) that moves those pins to the new `v1`, with auto-merge on.
+
+  Renovate is turned off for `camunda/sdk-infra` in the SDKs' Renovate config. Its `helpers:pinGitHubActionDigestsToSemver` preset reads `@v1` as "the latest 1.x release", and the semver tags moved on to 2.x, so it pinned the SDKs to `v1.19.0` (a December 3 commit) and dropped later fixes.
 
   Do **not** move it by hand. Both `actions/checkout` and semantic-release fetch tags, and a `v1` that moves mid-run makes `git fetch --tags` fail with `! [rejected] v1 -> v1 (would clobber existing tag)`, turning an otherwise clean release red.
 

@@ -1,0 +1,252 @@
+# Keep the SDK repos' camunda/sdk-infra refs pinned to the commit `v1` points to.
+#
+# The SDKs consume sdk-infra's reusable workflows and composite actions. The org
+# requires actions to be pinned to a full commit SHA, and Renovate cannot follow
+# sdk-infra's moving `v1` tag: it reads `@v1` as "the latest 1.x release", which
+# is a December 2026 commit, since the version tags moved on to 2.x. So the SDKs
+# turn Renovate off for camunda/sdk-infra, and this workflow opens the PRs instead.
+#
+# After each Release run on main (which moves `v1`), it rewrites every
+# `uses: camunda/sdk-infra/...@<ref>` on each SDK's main and stable/* branches to
+# `@<v1 sha> # v1` (.github/scripts/sdk-infra-refs.mjs), and opens or updates one
+# PR per branch, with auto-merge on. It runs nothing from the SDK repos.
+#
+# The camunda-sdk-automation App needs the `workflows` permission to push changes
+# to .github/workflows/. The token is minted with `permission-workflows: write`,
+# so a missing grant fails at that step rather than at the push.
+
+name: Update sdk-infra refs in the SDKs
+
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      repos:
+        description: 'Space-separated SDK repos to update (default: all)'
+        required: false
+        default: ''
+        type: string
+      dry-run:
+        description: 'Show the changes without pushing or opening PRs'
+        required: false
+        default: false
+        type: boolean
+
+permissions: {}
+
+# Runs queue rather than cancel, so the newest v1 always gets its own run; each
+# update force-pushes the same per-branch PR branch.
+concurrency:
+  group: sdk-infra-ref-update
+  cancel-in-progress: false
+
+env:
+  # Repos that consume sdk-infra by `uses:`. The App must be installed on each.
+  SDK_REPOS: >-
+    orchestration-cluster-api-js
+    orchestration-cluster-api-python
+    orchestration-cluster-api-csharp
+    orchestration-cluster-api-go
+    orchestration-cluster-api-rust
+    orchestration-cluster-api-java
+    orchestration-cluster-api-php
+    orchestration-cluster-api-dlang
+
+jobs:
+  resolve:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.v1.outputs.sha }}
+      repos: ${{ steps.repos.outputs.repos }}
+    steps:
+      - name: Resolve v1
+        id: v1
+        env:
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          refs=$(git ls-remote "https://github.com/${GITHUB_REPOSITORY}.git" refs/tags/v1 'refs/tags/v1^{}')
+          sha=$(awk '$2 == "refs/tags/v1^{}" { print $1 }' <<<"$refs")
+          [ -n "$sha" ] || sha=$(awk '$2 == "refs/tags/v1" { print $1 }' <<<"$refs")
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::could not resolve v1 (got '${sha}')"; exit 1; }
+          # The Release run leaves v1 alone when main has moved on; the run for the
+          # newer commit moves it and triggers its own update.
+          if [ -n "$RUN_SHA" ] && [ "$sha" != "$RUN_SHA" ]; then
+            echo "::notice::v1 is at ${sha}, not ${RUN_SHA}; the newer Release run will trigger the update."
+            sha=""
+          fi
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+
+      - name: Select repos
+        id: repos
+        if: steps.v1.outputs.sha != ''
+        env:
+          REQUESTED: ${{ inputs.repos }}
+        run: |
+          set -euo pipefail
+          read -ra known <<<"$SDK_REPOS"
+          if [ -z "${REQUESTED// /}" ]; then
+            selected=("${known[@]}")
+          else
+            read -ra selected <<<"$REQUESTED"
+            for r in "${selected[@]}"; do
+              [[ " ${known[*]} " == *" ${r} "* ]] || { echo "::error::${r} is not in SDK_REPOS"; exit 1; }
+            done
+          fi
+          printf '%s\n' "${selected[@]}" | jq -R . | jq -cs . | sed 's/^/repos=/' >> "$GITHUB_OUTPUT"
+
+  update:
+    needs: resolve
+    if: needs.resolve.outputs.sha != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write # Vault JWT login for the App credentials
+    strategy:
+      fail-fast: false
+      matrix:
+        repo: ${{ fromJSON(needs.resolve.outputs.repos) }}
+    steps:
+      - name: Check out sdk-infra at v1
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          path: .sdk-infra
+          persist-credentials: false
+
+      - name: Import secrets
+        id: secrets
+        uses: hashicorp/vault-action@892a26828f195e65540a40b4768ae4571f51ebfc # v4.0.0
+        with:
+          url: ${{ secrets.VAULT_ADDR }}
+          method: jwt
+          path: ${{ secrets.VAULT_JWT_PATH }}
+          role: ${{ secrets.VAULT_JWT_ROLE }}
+          jwtGithubAudience: ${{ secrets.VAULT_JWT_AUDIENCE }}
+          exportEnv: false
+          secrets: |
+            secret/data/products/agentic-experience/github.com/apps/camunda/camunda-sdk-automation GITHUB_APP_ID | APP_ID ;
+            secret/data/products/agentic-experience/github.com/apps/camunda/camunda-sdk-automation GITHUB_APP_PRIVATE_KEY | APP_PRIVATE_KEY ;
+
+      - name: Generate GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ steps.secrets.outputs.APP_ID }}
+          private-key: ${{ steps.secrets.outputs.APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ matrix.repo }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-workflows: write
+
+      - name: Update each branch
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: ${{ github.repository_owner }}/${{ matrix.repo }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+          DRY_RUN: ${{ inputs.dry-run || false }}
+        run: |
+          set -euo pipefail
+          short=${SHA:0:7}
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::${auth}"
+          git init -q repo
+          cd repo
+          git remote add origin "https://github.com/${REPO}.git"
+          git config http.https://github.com/.extraheader "AUTHORIZATION: basic ${auth}"
+          git config user.name 'camunda-sdk-automation[bot]'
+          git config user.email '290741040+camunda-sdk-automation[bot]@users.noreply.github.com'
+
+          # Full refs: a bare pattern also matches by suffix (renovate/stable/9-...).
+          # Checked substitutions: a failure inside `mapfile < <(...)` would read as
+          # "nothing to do" and end the job green.
+          heads=$(git ls-remote origin refs/heads/main 'refs/heads/stable/*')
+          mapfile -t bases < <(awk '{ sub("refs/heads/", "", $2); print $2 }' <<<"$heads")
+          [ "${#bases[@]}" -gt 0 ] || { echo "::error::${REPO}: no main or stable/* branch found"; exit 1; }
+          failed=0
+          for base in "${bases[@]}"; do
+            echo "::group::${REPO} ${base}"
+            head="ci/sdk-infra-update-${base//\//-}"
+            git fetch -q --depth=1 origin "refs/heads/${base}:refs/remotes/origin/${base}"
+            git checkout -q -f -B "$head" "origin/${base}"
+            if ! rewritten=$(node ../.sdk-infra/.github/scripts/sdk-infra-refs.mjs --sha "$SHA" --label v1 .); then
+              echo "::error::${REPO} ${base}: could not rewrite the sdk-infra refs"
+              failed=1
+              echo "::endgroup::"
+              continue
+            fi
+            mapfile -t changed < <(printf '%s' "$rewritten" | sed '/^$/d')
+            # --head matches the branch name only, so a fork PR with the same name would
+            # match too. Only touch our own PR: same repo, opened by the App. Any other
+            # open same-repo PR on this branch (any base) means someone else is using
+            # it, so the branch is left alone rather than force-pushed over.
+            prs=$(gh pr list --repo "$REPO" --head "$head" --state open \
+              --json number,baseRefName,isCrossRepository,author \
+              --jq '[.[] | select(.isCrossRepository | not)]')
+            others=$(jq -r '[.[] | select(.author.login != "app/camunda-sdk-automation") | "#\(.number)"] | join(" ")' <<<"$prs")
+            if [ -n "$others" ]; then
+              echo "::error::${REPO}: ${head} is the head of ${others}, which camunda-sdk-automation did not open; not touching it."
+              failed=1
+              echo "::endgroup::"
+              continue
+            fi
+            open=$(jq -r --arg base "$base" '[.[] | select(.author.login == "app/camunda-sdk-automation") | select(.baseRefName == $base)][0].number // ""' <<<"$prs")
+
+            if [ "${#changed[@]}" -eq 0 ]; then
+              echo "Already at ${short}."
+              if [ -n "$open" ] && [ "$DRY_RUN" != "true" ]; then
+                gh pr close "$open" --repo "$REPO" --delete-branch \
+                  --comment "${base} already uses camunda/sdk-infra at ${short}; closing." || failed=1
+              fi
+              echo "::endgroup::"
+              continue
+            fi
+
+            old=$(git diff -U0 | sed -nE 's#^-.*camunda/sdk-infra/[^@]+@([0-9a-f]{40}).*#\1#p' | sort -u | head -1)
+            git --no-pager diff --stat
+            if [ "$DRY_RUN" = "true" ]; then
+              echo "Dry run: would update ${#changed[@]} file(s) on ${base}."
+              echo "::endgroup::"
+              continue
+            fi
+
+            git commit -qam "ci: update camunda/sdk-infra to ${short}"
+            if ! git push -q -f origin "HEAD:refs/heads/${head}"; then
+              echo "::error::${REPO}: could not push ${head}. Does the App have the workflows permission?"
+              failed=1
+              echo "::endgroup::"
+              continue
+            fi
+
+            if [ -n "$old" ]; then
+              changes="[Changes since \`${old:0:7}\`](https://github.com/${GITHUB_REPOSITORY}/compare/${old}...${SHA})"
+            else
+              changes="[Commits up to \`${short}\`](https://github.com/${GITHUB_REPOSITORY}/commits/${SHA})"
+            fi
+            body=$(printf '%s\n' \
+              "Pins every \`camunda/sdk-infra\` reusable workflow and composite action on \`${base}\` to [\`${short}\`](https://github.com/${GITHUB_REPOSITORY}/commit/${SHA}), the commit \`v1\` points to." \
+              "" "${changes}" "" \
+              "Opened by [sdk-infra-ref-update](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}). Renovate is turned off for camunda/sdk-infra; this PR is updated in place by later runs.")
+            if [ -n "$open" ]; then
+              gh pr edit "$open" --repo "$REPO" --title "ci: update camunda/sdk-infra to ${short}" --body "$body" || failed=1
+              pr=$open
+            else
+              url=$(gh pr create --repo "$REPO" --base "$base" --head "$head" \
+                --title "ci: update camunda/sdk-infra to ${short}" --body "$body") || { failed=1; echo "::endgroup::"; continue; }
+              pr=${url##*/}
+            fi
+            gh pr merge "$pr" --repo "$REPO" --auto --squash \
+              || echo "::warning::${REPO}#${pr}: could not turn on auto-merge; merge it by hand."
+            echo "${REPO}#${pr} (${base})" >> "$GITHUB_STEP_SUMMARY"
+            echo "::endgroup::"
+          done
+          exit "$failed"
