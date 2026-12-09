@@ -133,3 +133,14 @@ test('rewriteTree does not follow symlinks out of .github', () => {
   assert.equal(readFileSync(join(root, 'src/notes.yml'), 'utf8'), ref);
   assert.equal(readFileSync(join(root, 'src/wf/ci.yml'), 'utf8'), ref);
 });
+
+test('rewriteTree does nothing when .github itself is a symlink', () => {
+  const root = mkdtempSync(join(tmpdir(), 'sdk-infra-refs-'));
+  mkdirSync(join(root, 'src'), { recursive: true });
+  const ref = '    uses: camunda/sdk-infra/.github/workflows/sdk-commitlint.yml@v1\n';
+  writeFileSync(join(root, 'src/notes.yml'), ref);
+  symlinkSync('src', join(root, '.github'));
+
+  assert.deepEqual(rewriteTree(root, SHA, 'v1'), []);
+  assert.equal(readFileSync(join(root, 'src/notes.yml'), 'utf8'), ref);
+});

@@ -9,7 +9,7 @@
 //   node sdk-infra-refs.mjs --sha <40-hex sha> [--label v1] <repo-root>
 //     Rewrites .github/**/*.y{a,}ml in place and prints each changed path.
 
-import { readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { lstatSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -67,7 +67,16 @@ function yamlFiles(dir) {
 
 export function rewriteTree(root, sha, label) {
   const changed = [];
-  for (const file of yamlFiles(join(root, '.github')).sort()) {
+  const github = join(root, '.github');
+  // readdirSync follows a symlinked .github, so check the root entry itself too.
+  let stat;
+  try {
+    stat = lstatSync(github);
+  } catch {
+    return changed;
+  }
+  if (!stat.isDirectory()) return changed;
+  for (const file of yamlFiles(github).sort()) {
     const before = readFileSync(file, 'utf8');
     const { text, changed: n } = rewriteRefs(before, sha, label);
     if (!n) continue;
