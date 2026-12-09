@@ -15,13 +15,27 @@ import { pathToFileURL } from 'node:url';
 
 // Only `uses:` lines, so mentions in `run:` scripts, inputs and comments stay put.
 const USES = /^(\s*(?:-\s+)?uses:\s*)(["']?)(camunda\/sdk-infra\/[^@\s"'#]+)@[^\s"'#]+\2(?:\s+#.*)?$/i;
+// A key whose value is a block scalar (`run: |`, `script: >-`, ...). Its content is
+// every following line indented deeper than the key, plus blank lines.
+const BLOCK = /^(\s*)(?:-\s+)?[^\s#][^:#]*:\s*[|>][0-9+-]*\s*(?:#.*)?$/;
 
 export function rewriteRefs(text, sha, label) {
   if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error(`expected a full 40-character commit sha, got "${sha}"`);
   let changed = 0;
+  let blockIndent = -1;
   const lines = text.split('\n').map((line) => {
     const cr = line.endsWith('\r') ? '\r' : '';
     const body = cr ? line.slice(0, -1) : line;
+    if (blockIndent >= 0) {
+      if (body.trim() === '' || body.search(/\S/) > blockIndent) return line;
+      blockIndent = -1;
+    }
+    const block = BLOCK.exec(body);
+    if (block) {
+      // A `- key: |` item's content is indented past the dash, not just the key.
+      blockIndent = block[1].length + (/^\s*-\s/.test(body) ? 1 : 0);
+      return line;
+    }
     const m = USES.exec(body);
     if (!m) return line;
     const next = `${m[1]}${m[2]}${m[3]}@${sha}${m[2]} # ${label}`;

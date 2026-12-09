@@ -167,14 +167,24 @@ jobs:
           git config user.email '290741040+camunda-sdk-automation[bot]@users.noreply.github.com'
 
           # Full refs: a bare pattern also matches by suffix (renovate/stable/9-...).
-          mapfile -t bases < <(git ls-remote origin refs/heads/main 'refs/heads/stable/*' | awk '{ sub("refs/heads/", "", $2); print $2 }')
+          # Checked substitutions: a failure inside `mapfile < <(...)` would read as
+          # "nothing to do" and end the job green.
+          heads=$(git ls-remote origin refs/heads/main 'refs/heads/stable/*')
+          mapfile -t bases < <(awk '{ sub("refs/heads/", "", $2); print $2 }' <<<"$heads")
+          [ "${#bases[@]}" -gt 0 ] || { echo "::error::${REPO}: no main or stable/* branch found"; exit 1; }
           failed=0
           for base in "${bases[@]}"; do
             echo "::group::${REPO} ${base}"
             head="ci/sdk-infra-update-${base//\//-}"
             git fetch -q --depth=1 origin "refs/heads/${base}:refs/remotes/origin/${base}"
             git checkout -q -f -B "$head" "origin/${base}"
-            mapfile -t changed < <(node ../.sdk-infra/.github/scripts/sdk-infra-refs.mjs --sha "$SHA" --label v1 .)
+            if ! rewritten=$(node ../.sdk-infra/.github/scripts/sdk-infra-refs.mjs --sha "$SHA" --label v1 .); then
+              echo "::error::${REPO} ${base}: could not rewrite the sdk-infra refs"
+              failed=1
+              echo "::endgroup::"
+              continue
+            fi
+            mapfile -t changed < <(printf '%s' "$rewritten" | sed '/^$/d')
             open=$(gh pr list --repo "$REPO" --head "$head" --base "$base" --state open --json number --jq '.[0].number // ""')
 
             if [ "${#changed[@]}" -eq 0 ]; then

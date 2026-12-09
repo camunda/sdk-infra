@@ -44,6 +44,28 @@ test('leaves other actions, local refs and non-uses mentions alone', () => {
   assert.deepEqual(rewriteRefs(input, SHA, 'v1'), { text: input, changed: 0 });
 });
 
+test('leaves uses: text inside block scalars alone', () => {
+  const input = [
+    '      - run: |',
+    '          cat > ci.yml <<YAML',
+    '          uses: camunda/sdk-infra/.github/workflows/sdk-commitlint.yml@v1',
+    '          YAML',
+    '      - uses: actions/github-script@x # v1',
+    '        with:',
+    '          script: >-',
+    '            uses: camunda/sdk-infra/actions/start-camunda@v1',
+    '',
+    '            more',
+    '      - uses: camunda/sdk-infra/actions/stop-camunda@v1',
+  ].join('\n');
+  const { text, changed } = rewriteRefs(input, SHA, 'v1');
+  assert.equal(changed, 1);
+  const lines = text.split('\n');
+  assert.equal(lines[2], input.split('\n')[2]);
+  assert.equal(lines[7], input.split('\n')[7]);
+  assert.equal(lines[10], `      - uses: camunda/sdk-infra/actions/stop-camunda@${SHA} # v1`);
+});
+
 test('is idempotent and keeps CRLF line endings', () => {
   const pinned = `    uses: camunda/sdk-infra/.github/workflows/sdk-commitlint.yml@${SHA} # v1\r\n`;
   assert.deepEqual(rewriteRefs(pinned, SHA, 'v1'), { text: pinned, changed: 0 });
