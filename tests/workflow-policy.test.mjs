@@ -290,3 +290,16 @@ test('setup-sdk-toolchain turns off every cache when cache is false', () => {
   assert.match(byAction['actions/setup-java'], /cache: \$\{\{ inputs\.cache == 'true' && 'maven' \|\| '' \}\}/);
   assert.match(byAction['astral-sh/setup-uv'], /enable-cache: \$\{\{ inputs\.cache == 'true' && 'auto' \|\| 'false' \}\}/);
 });
+
+test('sdk-infra-ref-update runs nothing from the SDK repos it can push to', () => {
+  // Its App token can rewrite the SDKs' workflows, so the job only edits text.
+  const text = code(read('sdk-infra-ref-update.yml'));
+  const checkouts = [...text.matchAll(/uses: actions\/checkout@[^\n]*\n\s+with:\n((?:\s{10}.*\n)+)/g)].map((m) => m[1]);
+  assert.equal(checkouts.length, 1, 'only sdk-infra is checked out with actions/checkout');
+  assert.doesNotMatch(checkouts[0], /repository:/, 'the checkout is sdk-infra itself');
+  assert.match(checkouts[0], /persist-credentials: false/);
+  const run = text.slice(text.indexOf('- name: Update each branch'));
+  assert.doesNotMatch(run, /\b(npm|npx|make|uv|pip|cargo|go|dotnet|mvn|bash|sh|source)\s/, 'no SDK tooling runs');
+  assert.doesNotMatch(run, /git (clone|submodule)|\.\/[\w./-]+\.sh/, 'no SDK scripts or hooks run');
+  assert.match(text, /permission-workflows: write/, 'the token asks for workflows, so a missing grant fails at mint time');
+});
