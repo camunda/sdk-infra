@@ -2,12 +2,22 @@
 
 How to adopt sdk-infra in an existing SDK repo. Each step is independent — adopt incrementally.
 
-The examples use `@v1` for readability. Once the repo is listed in `SDK_REPOS` in
-`.github/workflows/sdk-infra-ref-update.yml`, that workflow pins every
-`camunda/sdk-infra` ref to the commit `v1` points to and keeps it current. Also turn
-Renovate off for `camunda/sdk-infra` (a `packageRules` entry with
-`"matchPackageNames": ["camunda/sdk-infra"], "enabled": false`), or it will pin an
-old 1.x release.
+The examples use `@v1` for readability. The org requires actions to be pinned to a
+full commit SHA, so pin each `camunda/sdk-infra` ref to the commit `v1` points to
+(`@<sha> # v1`), and add this as the **last** `packageRules` entry in the repo's
+Renovate config, so Renovate follows `v1` by commit on every base branch instead of
+pinning an old 1.x release:
+
+```json
+{
+  "matchManagers": ["github-actions"],
+  "matchPackageNames": ["camunda/sdk-infra"],
+  "extractVersion": "^(?<version>v1)$",
+  "versioning": "loose",
+  "enabled": true,
+  "automerge": true
+}
+```
 
 ## Phase 1: Reusable workflows (CI dedup)
 
