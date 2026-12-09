@@ -185,7 +185,11 @@ jobs:
               continue
             fi
             mapfile -t changed < <(printf '%s' "$rewritten" | sed '/^$/d')
-            open=$(gh pr list --repo "$REPO" --head "$head" --base "$base" --state open --json number --jq '.[0].number // ""')
+            # --head matches the branch name only, so a fork PR with the same name would
+            # match too. Only touch our own PR: same repo, opened by the App.
+            open=$(gh pr list --repo "$REPO" --head "$head" --base "$base" --state open \
+              --json number,isCrossRepository,author \
+              --jq '[.[] | select(.isCrossRepository | not) | select(.author.login == "app/camunda-sdk-automation")][0].number // ""')
 
             if [ "${#changed[@]}" -eq 0 ]; then
               echo "Already at ${short}."

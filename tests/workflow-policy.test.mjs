@@ -302,4 +302,6 @@ test('sdk-infra-ref-update runs nothing from the SDK repos it can push to', () =
   assert.doesNotMatch(run, /\b(npm|npx|make|uv|pip|cargo|go|dotnet|mvn|bash|sh|source)\s/, 'no SDK tooling runs');
   assert.doesNotMatch(run, /git (clone|submodule)|\.\/[\w./-]+\.sh/, 'no SDK scripts or hooks run');
   assert.match(text, /permission-workflows: write/, 'the token asks for workflows, so a missing grant fails at mint time');
+  assert.match(text, /select\(\.isCrossRepository \| not\) \| select\(\.author\.login == "app\/camunda-sdk-automation"\)/,
+    'only its own same-repo PR is edited, closed or auto-merged, never a fork PR with the same branch name');
 });
