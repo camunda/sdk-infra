@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { rewriteRefs, rewriteTree } from '../.github/scripts/sdk-infra-refs.mjs';
@@ -117,4 +117,19 @@ test('rewriteTree updates yaml under .github and reports the changed files', () 
   assert.match(readFileSync(join(root, '.github/workflows/ci.yml'), 'utf8'), new RegExp(`@${SHA} # v1`));
   assert.equal(readFileSync(join(root, 'src/notes.yml'), 'utf8'), ref);
   assert.deepEqual(rewriteTree(root, SHA, 'v1'), []);
+});
+
+test('rewriteTree does not follow symlinks out of .github', () => {
+  const root = mkdtempSync(join(tmpdir(), 'sdk-infra-refs-'));
+  mkdirSync(join(root, '.github/workflows'), { recursive: true });
+  mkdirSync(join(root, 'src/wf'), { recursive: true });
+  const ref = '    uses: camunda/sdk-infra/.github/workflows/sdk-commitlint.yml@v1\n';
+  writeFileSync(join(root, 'src/notes.yml'), ref);
+  writeFileSync(join(root, 'src/wf/ci.yml'), ref);
+  symlinkSync('../../src/notes.yml', join(root, '.github/workflows/linked.yml'));
+  symlinkSync('../src/wf', join(root, '.github/linked-dir'));
+
+  assert.deepEqual(rewriteTree(root, SHA, 'v1'), []);
+  assert.equal(readFileSync(join(root, 'src/notes.yml'), 'utf8'), ref);
+  assert.equal(readFileSync(join(root, 'src/wf/ci.yml'), 'utf8'), ref);
 });

@@ -57,8 +57,10 @@ function yamlFiles(dir) {
   }
   for (const e of entries) {
     const p = join(dir, e.name);
+    // Dirent types come from lstat, so a symlink is neither: it is skipped, and a
+    // link cannot redirect the write (or the walk) outside .github/.
     if (e.isDirectory()) out = out.concat(yamlFiles(p));
-    else if (/\.ya?ml$/.test(e.name)) out.push(p);
+    else if (e.isFile() && /\.ya?ml$/.test(e.name)) out.push(p);
   }
   return out;
 }
