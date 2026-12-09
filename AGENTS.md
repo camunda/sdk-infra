@@ -179,12 +179,25 @@ publish job `needs`. The points below are deliberate:
   the gate fails at once. Tags are never analysed, so tag- and
   release-triggered callers pass `ref: refs/heads/<branch>`.
 - **Alerts must describe the published commit.** Alerts listed by ref reflect
-  the newest analysis of each category. If that is no longer the published
-  commit when the alerts are read (a later push, or racing analyses of two
-  quick pushes), or the newest analysis of a category cannot be found, the
-  gate fails closed: re-run the release from the latest commit, or use the
-  override. With `code-scanning-wait-minutes: 0` a moved ref is a warning
-  instead.
+  the newest analysis of each category, so they can describe another commit
+  when two pushes land close together. The gate tells the cases apart by
+  history:
+  - **Every category's newest analysis is of an ancestor**: that scan just
+    finished after the published commit's, and the ref's alerts stay on it
+    until the next push, so waiting cannot help. The gate falls back to those
+    alerts with a warning, as on a timeout: they still block, but findings new
+    in the published commit are not checked.
+  - **The ref has moved on to a descendant, and the run is a `push` to that
+    ref**: the newer push's release run gates and publishes it, and
+    semantic-release does not publish from a commit behind its branch. Code
+    scanning reports "superseded" rather than blocking, the run summary says
+    so, and the gate sets its `superseded` output to `true`. Other alert types
+    still block. (The compare API confirms the descendant.)
+  - **Anything else** (a tag or manually triggered run, diverged history, a
+    failed compare, a category whose newest analysis cannot be found) fails
+    closed: re-run the release from the latest commit, or use the override.
+
+  With `code-scanning-wait-minutes: 0` a moved ref is only a warning.
 - **Dependabot is default-branch only.** The API has no ref filter, so on any
   other ref (for example `stable/*`) the check is skipped with a warning.
 - **Only runtime Dependabot alerts block by default.** `dependabot-scopes`
