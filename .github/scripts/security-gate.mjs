@@ -530,7 +530,13 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
   // a push to that ref, the newer push's release run gates and publishes it
   // (and semantic-release does not publish from a commit behind its branch),
   // so this run is superseded. Anything else still fails closed.
-  const resolveMoved = (others) => {
+  // Resolved over every expected category, not just those that analysed the
+  // commit: after a timeout, a category that never did could have moved
+  // anywhere. Any unresolved category fails closed.
+  const resolveMoved = (data) => {
+    const keys = [...new Set([...coverage.expected, ...analysisCoverage(data, sha, ancestorShas).expected])];
+    const { others, unresolved } = movedPast(data, sha, keys);
+    if (unresolved.length) return null;
     if (others.every((c) => ancestorShas.includes(c))) {
       const older = others.map((c) => c.slice(0, 12)).join(", ");
       return { fallback: `code scanning finished analysing ${older}, an ancestor, after ${sha.slice(0, 12)}, so the open alerts of ${ref} describe that commit; findings new in ${sha.slice(0, 12)} are not checked.` };
@@ -563,11 +569,10 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
     const seen = failedIn(after.data);
     if (seen.length) return fail(failedMessage(seen));
     const partial = analysisCoverage(after.data ?? [], sha, ancestorShas);
-    const { moved, others, unresolved } = movedPast(after.data ?? [], sha, [...new Set([...coverage.present, ...partial.present])]);
+    const { moved } = movedPast(after.data ?? [], sha, [...new Set([...coverage.present, ...partial.present])]);
     if (moved && waitMinutes > 0) {
-      // A category the partial window did not reach could describe anything,
-      // so only a complete recheck may supersede or fall back.
-      const resolved = unresolved.length ? null : resolveMoved(others);
+      // A category the partial window did not reach is unresolved, so it fails closed.
+      const resolved = resolveMoved(after.data ?? []);
       if (resolved?.superseded) return resolved.superseded;
       if (resolved?.fallback) message = withNote(resolved.fallback);
       else return fail(`${movedText(moved)} Re-run the release from the latest commit, or use the override.`);
@@ -586,14 +591,14 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
   // has since moved on, its alerts describe another commit.
   const analysed = [...new Set([...coverage.present, ...late.present])];
   if (analysed.length) {
-    const { moved, others, unresolved } = movedPast(after.data, sha, analysed);
+    const { moved, unresolved } = movedPast(after.data, sha, analysed);
     if (unresolved.length) {
       return fail(`could not establish the latest analysis of ${ref} for ${unresolved.join(", ")}, so its alerts may describe another commit.`);
     }
     if (moved) {
       const text = movedText(moved);
       if (waitMinutes > 0) {
-        const resolved = resolveMoved(others);
+        const resolved = resolveMoved(after.data);
         if (resolved?.superseded) return resolved.superseded;
         if (!resolved?.fallback) return fail(`${text} Re-run the release from the latest commit, or use the override.`);
         message = withNote(resolved.fallback);

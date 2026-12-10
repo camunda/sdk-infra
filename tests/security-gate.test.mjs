@@ -517,6 +517,24 @@ describe("collectCodeScanning", () => {
     assert.match(r.message, /moved on to c{12}/);
   });
 
+  it("after a timeout, checks the categories that never analysed the commit before superseding", async () => {
+    let t = 0;
+    // js analysed SHA then moved to a descendant; actions never analysed SHA
+    // and its newest analysis is of diverged history.
+    const other = "f".repeat(40);
+    const partial = [analysis(SHA, "js", 30), analysis(PREV, "js", 10), analysis(PREV, "actions", 11)];
+    const recheck = [analysis(NEXT, "js", 40), analysis(other, "actions", 39), ...partial];
+    const cmp = (path) => ({ ok: true, data: { status: path.endsWith(`...${other}`) ? "diverged" : "ahead" } });
+    const { api } = fakeApi([partial, recheck], DATES, cmp);
+    const r = await collectCodeScanning({ ...opts, ...pushRun, waitMinutes: 1, api, now: () => (t += 60_000) });
+    assert.equal(r.status, "error");
+    assert.match(r.message, /moved on/);
+    // With actions still on the ancestor, the same run is superseded.
+    t = 0;
+    const { api: api2 } = fakeApi([partial, [analysis(NEXT, "js", 40), ...partial]]);
+    assert.equal((await collectCodeScanning({ ...opts, ...pushRun, waitMinutes: 1, api: api2, now: () => (t += 60_000) })).status, "superseded");
+  });
+
   it("treats a mix of an ancestor and a descendant as moved on", async () => {
     const both = [analysis(SHA, "js", 30), analysis(SHA, "actions", 31), analysis(PREV, "js", 10), analysis(PREV, "actions", 11)];
     const recheck = [analysis(NEXT, "actions", 41), analysis(PREV, "js", 40), ...both];
