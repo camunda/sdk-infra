@@ -311,7 +311,7 @@ This repo uses two versioning schemes:
 - **npm package**: Automated via [semantic-release](https://github.com/semantic-release/semantic-release) on the `main` branch. The version in `package.json` is `0.0.0-semantic-release` (sentinel — never edit manually).
 - **GitHub refs**: The moving major tag `v1` only. The `Release` workflow moves it to every commit that lands on `main`, as a step after semantic-release. SDK repos pin `uses: camunda/sdk-infra/...` to the commit `v1` points to (`@<sha> # v1`), because the org requires actions to be pinned to a full commit SHA. Renovate keeps those pins on `v1`: a rule in each SDK's Renovate config opens an auto-merging digest update whenever `v1` moves, on `main` and the `stable/*` branches.
 
-  The rule has to restrict Renovate to the `v1` tag itself. Without it, `helpers:pinGitHubActionDigestsToSemver` reads `@v1` as "the latest 1.x release", and the semver tags have moved on to 2.x, so it pinned the SDKs to `v1.19.0` (a December 3 commit) and dropped later fixes. It must be the last `packageRules` entry, so it overrides the stable-branch and major-update rules:
+  The rule has to restrict Renovate to the `v1` tag itself. Without it, `helpers:pinGitHubActionDigestsToSemver` reads `@v1` as "the latest 1.x release", and the semver tags have moved on to 2.x, so it pinned the SDKs to `v1.19.0` (a December 3 commit) and dropped later fixes. It must be the last `packageRules` entry, so it overrides the stable-branch and major-update rules. `pinDigests` makes Renovate pin floating `@v1` refs even in repos that don't extend `helpers:pinGitHubActionDigestsToSemver` (PHP and Java don't):
 
   ```json
   {
@@ -319,6 +319,7 @@ This repo uses two versioning schemes:
     "matchPackageNames": ["camunda/sdk-infra"],
     "extractVersion": "^(?<version>v1)$",
     "versioning": "loose",
+    "pinDigests": true,
     "enabled": true,
     "automerge": true
   }

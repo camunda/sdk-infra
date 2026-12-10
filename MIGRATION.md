@@ -14,6 +14,7 @@ pinning an old 1.x release:
   "matchPackageNames": ["camunda/sdk-infra"],
   "extractVersion": "^(?<version>v1)$",
   "versioning": "loose",
+  "pinDigests": true,
   "enabled": true,
   "automerge": true
 }
