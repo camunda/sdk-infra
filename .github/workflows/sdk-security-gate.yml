@@ -133,6 +133,15 @@ on:
         required: false
         default: 'v1'
         type: string
+    outputs:
+      superseded:
+        description: >-
+          'true' when a newer push to the same branch supersedes this run: the
+          ref has moved on to a descendant, whose release run gates and publishes
+          it. The gate passes (unless another alert type blocks); a publish job
+          that would not skip a commit behind its branch on its own should skip
+          when this is 'true'.
+        value: ${{ jobs.gate.outputs.superseded }}
     secrets:
       VAULT_ADDR:
         required: false
@@ -347,6 +356,8 @@ jobs:
     permissions:
       contents: read
       security-events: read
+    outputs:
+      superseded: ${{ steps.evaluate.outputs.superseded }}
     env:
       REF: ${{ inputs.ref || github.ref }}
       SHA: ${{ inputs.sha || github.sha }}
@@ -371,6 +382,7 @@ jobs:
         run: node .sdk-infra/.github/scripts/security-gate.mjs code-scanning
 
       - name: Evaluate
+        id: evaluate
         env:
           MODE: ${{ inputs.mode }}
           THRESHOLD: ${{ inputs.severity-threshold }}

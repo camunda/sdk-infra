@@ -152,7 +152,7 @@ Inputs worth knowing:
 | `dependabot-scopes` | `runtime` | Dependency scopes whose Dependabot alerts can block: `runtime`, `development` or both. Development-scope alerts (build and release tooling, such as the `tar` bundled inside npm) are listed and warned about but do not block. An alert with no scope counts as runtime. |
 | `alert-types` | `code-scanning,dependabot,secret-scanning` | Use `code-scanning` until the `camunda-sdk-automation` App has read on Dependabot and secret scanning alerts. |
 | `on-missing-code-scanning` | `fail` | `fail`, `warn` or `pass` when the ref has no code scanning analyses. |
-| `code-scanning-wait-minutes` | `20` | Wait for the published commit's analysis (cap 45). On a timeout the gate warns and checks the branch's latest completed analysis instead. A failed analysis, or the branch's alerts having moved on to another commit, block. `0` reads the latest analysis without waiting and only warns. |
+| `code-scanning-wait-minutes` | `20` | Wait for the published commit's analysis (cap 45). On a timeout the gate warns and checks the branch's latest completed analysis instead. A failed analysis blocks. If the branch's alerts describe another commit, an ancestor whose scan finished late is used with a warning, and a newer push to the same branch marks the run superseded (output `superseded: 'true'`, code scanning not counted); anything else blocks. `0` reads the latest analysis without waiting and only warns. |
 | `mode` | `enforce` | `report` turns findings and gate errors into warnings. Infrastructure errors (Vault, the App token, the GitHub API) only warn in either mode: the affected alert type is reported as not checked. |
 
 **Hotfix override.** Normally you fix the alert, or dismiss it in the Security
