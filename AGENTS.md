@@ -192,7 +192,9 @@ publish job `needs`. The points below are deliberate:
     semantic-release does not publish from a commit behind its branch. Code
     scanning reports "superseded" rather than blocking, the run summary says
     so, and the gate sets its `superseded` output to `true`. Other alert types
-    still block. (The compare API confirms the descendant.)
+    still block. The compare API must confirm that both the newer commit and
+    the branch's current head descend from the published commit (a branch reset
+    back to it does not count), and every category must be resolved.
   - **Anything else** (a tag or manually triggered run, diverged history, a
     failed compare, a category whose newest analysis cannot be found) fails
     closed: re-run the release from the latest commit, or use the override.

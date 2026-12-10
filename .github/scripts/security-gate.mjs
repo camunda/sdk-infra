@@ -535,12 +535,19 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
       const older = others.map((c) => c.slice(0, 12)).join(", ");
       return { fallback: `code scanning finished analysing ${older}, an ancestor, after ${sha.slice(0, 12)}, so the open alerts of ${ref} describe that commit; findings new in ${sha.slice(0, 12)} are not checked.` };
     }
-    if (runEvent !== "push" || runRef !== ref) return null;
+    if (runEvent !== "push" || runRef !== ref || !ref.startsWith("refs/heads/")) return null;
     const newer = others.filter((c) => !ancestorShas.includes(c));
-    for (const c of newer) {
+    const descends = (c) => {
       const cmp = api([`repos/${repo}/compare/${sha}...${c}`]);
-      if (!cmp.ok || cmp.data?.status !== "ahead") return null;
-    }
+      return cmp.ok && cmp.data?.status === "ahead";
+    };
+    if (!newer.every(descends)) return null;
+    // Retained analyses prove ancestry, not that the branch is still ahead (it
+    // may have been reset). Only a branch head that descends from this commit
+    // has a push of its own to gate and publish it.
+    const head = api([`repos/${repo}/git/ref/${ref.slice("refs/".length)}`]);
+    const headSha = head.ok ? head.data?.object?.sha : null;
+    if (!headSha || headSha === sha || !descends(headSha)) return null;
     return {
       superseded: {
         status: "superseded",
@@ -556,9 +563,11 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
     const seen = failedIn(after.data);
     if (seen.length) return fail(failedMessage(seen));
     const partial = analysisCoverage(after.data ?? [], sha, ancestorShas);
-    const { moved, others } = movedPast(after.data ?? [], sha, [...new Set([...coverage.present, ...partial.present])]);
+    const { moved, others, unresolved } = movedPast(after.data ?? [], sha, [...new Set([...coverage.present, ...partial.present])]);
     if (moved && waitMinutes > 0) {
-      const resolved = resolveMoved(others);
+      // A category the partial window did not reach could describe anything,
+      // so only a complete recheck may supersede or fall back.
+      const resolved = unresolved.length ? null : resolveMoved(others);
       if (resolved?.superseded) return resolved.superseded;
       if (resolved?.fallback) message = withNote(resolved.fallback);
       else return fail(`${movedText(moved)} Re-run the release from the latest commit, or use the override.`);

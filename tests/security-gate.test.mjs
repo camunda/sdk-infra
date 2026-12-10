@@ -262,14 +262,15 @@ describe("collectCodeScanning", () => {
    * served 100 per page. The last entry is reused for the re-check made after
    * listing alerts.
    */
-  function fakeApi(polls, dates = DATES, compare = { ok: true, data: { status: "ahead" } }) {
+  function fakeApi(polls, dates = DATES, compare = { ok: true, data: { status: "ahead" } }, head = NEXT) {
     const calls = [];
     let poll = -1;
     const api = (args) => {
       const path = args.at(-1);
       calls.push(path);
       if (path.includes("/commits?")) return { ok: true, data: [SHA, ...HISTORY].map((sha) => ({ sha, commit: at(dates[sha]) })) };
-      if (path.includes("/compare/")) return compare;
+      if (path.includes("/compare/")) return typeof compare === "function" ? compare(path) : compare;
+      if (path.includes("/git/ref/")) return { ok: true, data: { object: { sha: head } } };
       if (path.includes("/alerts")) return { ok: true, data: alertsPage };
       const page = Number(/[?&]page=(\d+)/.exec(path)?.[1] ?? 1);
       if (page === 1) poll = Math.min(poll + 1, polls.length - 1);
@@ -478,6 +479,42 @@ describe("collectCodeScanning", () => {
       assert.equal(r.status, "error");
       assert.match(r.message, /moved on to c{12}/);
     }
+  });
+
+  it("still fails closed when the branch head no longer descends from the commit", async () => {
+    // The branch was reset back to SHA after NEXT was analysed: NEXT's analysis
+    // lingers, but no newer push exists to publish anything.
+    const { api } = fakeApi([done, [analysis(NEXT, "js", 40), ...done]], DATES, undefined, SHA);
+    const reset = await collectCodeScanning({ ...opts, ...pushRun, waitMinutes: 5, api });
+    assert.equal(reset.status, "error");
+    assert.match(reset.message, /moved on to c{12}/);
+    // Or it was reset to a commit that does not descend from SHA.
+    const other = "f".repeat(40);
+    const cmp = (path) => ({ ok: true, data: { status: path.endsWith(`...${other}`) ? "diverged" : "ahead" } });
+    const { api: api2 } = fakeApi([done, [analysis(NEXT, "js", 40), ...done]], DATES, cmp, other);
+    assert.equal((await collectCodeScanning({ ...opts, ...pushRun, waitMinutes: 5, api: api2 })).status, "error");
+  });
+
+  it("does not supersede from a partial recheck that left a category unresolved", async () => {
+    // SHA was analysed by js and actions. The recheck's first page shows a
+    // descendant for js only, then the API fails before actions is found.
+    const both = [analysis(SHA, "js", 30), analysis(SHA, "actions", 31), analysis(PREV, "js", 10), analysis(PREV, "actions", 11)];
+    const page1 = [analysis(NEXT, "js", 40), ...Array.from({ length: 99 }, (_, i) => analysis("e".repeat(40), "other", 39 - i * 0.1))];
+    let poll = 0;
+    const api = (args) => {
+      const path = args.at(-1);
+      if (path.includes("/commits?")) return { ok: true, data: [SHA, ...HISTORY].map((sha) => ({ sha, commit: at(DATES[sha]) })) };
+      if (path.includes("/alerts")) return { ok: true, data: alertsPage };
+      if (path.includes("/compare/")) return { ok: true, data: { status: "ahead" } };
+      if (path.includes("/git/ref/")) return { ok: true, data: { object: { sha: NEXT } } };
+      if (/[?&]page=1(&|$)/.test(path)) poll += 1;
+      if (poll === 1) return { ok: true, data: both };
+      if (/[?&]page=2/.test(path)) return { ok: false, status: 502, message: "bad gateway" };
+      return { ok: true, data: page1 };
+    };
+    const r = await collectCodeScanning({ ...opts, ...pushRun, waitMinutes: 5, api });
+    assert.equal(r.status, "error");
+    assert.match(r.message, /moved on to c{12}/);
   });
 
   it("treats a mix of an ancestor and a descendant as moved on", async () => {
