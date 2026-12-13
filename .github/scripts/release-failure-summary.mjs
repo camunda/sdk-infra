@@ -20,7 +20,7 @@ import { pathToFileURL } from "node:url";
 
 export const MAX_JOBS = 5;
 export const MAX_ERRORS = 5;
-export const MAX_ERROR_LENGTH = 300;
+export const MAX_ERROR_LENGTH = 600;
 // Slack rejects a section block whose text is longer than 3000 characters.
 const SECTION_LIMIT = 3000;
 

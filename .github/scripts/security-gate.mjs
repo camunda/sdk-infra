@@ -218,8 +218,23 @@ export function classifyAlerts(type, alerts, threshold) {
   return { blocking, below, unrated };
 }
 
+const MAX_FINDING_LENGTH = 200;
+
 function describeAlert(type, alert) {
-  if (type === "code-scanning") return [alert.rule, alert.path].filter(Boolean).join(" in ");
+  if (type === "code-scanning") {
+    // Results collected before these fields existed keep the short form.
+    if (!alert.description && !alert.line && !alert.message) return [alert.rule, alert.path].filter(Boolean).join(" in ");
+    const rule = alert.description ? `${alert.rule} (${alert.description})` : alert.rule;
+    const where = alert.path ? ` at ${alert.path}${alert.line ? `:${alert.line}` : ""}` : "";
+    let text = `${rule}${where}.`;
+    if (alert.message) {
+      const finding = alert.message.length > MAX_FINDING_LENGTH ? `${alert.message.slice(0, MAX_FINDING_LENGTH - 1)}…` : alert.message;
+      text += ` ${finding}`;
+    }
+    const seen = Date.parse(alert.firstSeen);
+    if (Number.isFinite(seen)) text += ` First seen ${new Date(seen).toISOString().slice(0, 16).replace("T", " ")} UTC.`;
+    return text;
+  }
   if (type === "dependabot") {
     const pkg = [alert.ecosystem, alert.package].filter(Boolean).join(":");
     return [pkg, alert.ghsa, alert.manifest && `(${alert.manifest})`].filter(Boolean).join(" ");
@@ -502,13 +517,24 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
     if (isMissing(res)) return { status: "missing", message: `no code scanning alerts for ${ref} (${res.message}).${tagHint}`, alerts: [] };
     return infra(`listing alerts failed: ${res.message}`);
   }
-  const alerts = (res.data ?? []).flat().map((a) => ({
-    number: a.number,
-    severity: a.rule?.security_severity_level ?? null,
-    rule: a.rule?.id ?? a.rule?.name,
-    path: a.most_recent_instance?.location?.path,
-    url: a.html_url,
-  }));
+  const alerts = (res.data ?? []).flat().map((a) => {
+    const instance = a.most_recent_instance ?? {};
+    // CodeQL repeats the finding once per flow path; one copy says it all.
+    const message = [...new Set((instance.message?.text ?? "").split("\n").map((l) => l.trim()).filter(Boolean))].join(" ");
+    const alert = {
+      number: a.number,
+      severity: a.rule?.security_severity_level ?? null,
+      rule: a.rule?.id ?? a.rule?.name,
+      url: a.html_url,
+      description: a.rule?.description,
+      path: instance.location?.path,
+      line: instance.location?.start_line,
+      message,
+      firstSeen: a.created_at,
+    };
+    for (const k of Object.keys(alert)) if (alert[k] === undefined || alert[k] === "") delete alert[k];
+    return alert;
+  });
 
   // Re-read the analyses after listing alerts, over a window that provably
   // holds every analysis of the commit (as the wait does), so that:

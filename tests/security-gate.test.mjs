@@ -244,6 +244,20 @@ describe("evaluate", () => {
     assert.equal(both.superseded, true);
   });
 
+  it("describes a code scanning alert with its rule, location, finding and first-seen date", () => {
+    const alert = {
+      number: 28, severity: "high", rule: "js/polynomial-redos", url: "https://x/28",
+      description: "Polynomial regular expression used on uncontrolled data",
+      path: "src/a.ts", line: 677, message: "May run slow on '/'.", firstSeen: "2026-12-12T20:02:33Z",
+    };
+    const v = evaluate(base, { ...clean, "code-scanning": ok([alert]) });
+    assert.equal(v.blocked, true);
+    assert.match(v.summary, /js\/polynomial-redos \(Polynomial regular expression used on uncontrolled data\) at src\/a\.ts:677\. May run slow on '\/'\. First seen 2026-12-12 20:02 UTC\./);
+    // Older results without the extra fields still read as before.
+    const bare = evaluate(base, { ...clean, "code-scanning": ok([{ number: 7, severity: "high", rule: "js/x", path: "src/b.ts" }]) });
+    assert.match(bare.summary, /\| js\/x in src\/b\.ts \|/);
+  });
+
   it("fails closed on invalid configuration", () => {
     assert.equal(evaluate({ ...base, mode: "reprot" }, clean).blocked, true);
     assert.equal(evaluate({ ...base, threshold: "severe" }, clean).blocked, true);
@@ -283,11 +297,31 @@ describe("collectCodeScanning", () => {
   const opts = { repo: "camunda/x", ref: "refs/heads/main", sha: SHA, pollSeconds: 1, wait: async () => {} };
   const done = [analysis(SHA, "js", 30), analysis(PREV, "js", 10), analysis(OLDER, "js", -100)];
 
+  it("keeps the rule description, location, finding and first-seen date of each alert", async () => {
+    const detailed = [[{
+      number: 28,
+      created_at: "2026-12-12T20:02:33Z",
+      html_url: "u28",
+      rule: { id: "js/polynomial-redos", security_severity_level: "high", description: "Polynomial regular expression used on uncontrolled data" },
+      most_recent_instance: {
+        location: { path: "src/a.ts", start_line: 677 },
+        message: { text: "May run slow on '/'.\nMay run slow on '/'.\nMay run slow on '/'." },
+      },
+    }]];
+    const { api } = fakeApi([done]);
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 0, api: (args) => (args.at(-1).includes("/alerts") ? { ok: true, data: detailed } : api(args)) });
+    assert.deepEqual(r.alerts, [{
+      number: 28, severity: "high", rule: "js/polynomial-redos", url: "u28",
+      description: "Polynomial regular expression used on uncontrolled data",
+      path: "src/a.ts", line: 677, message: "May run slow on '/'.", firstSeen: "2026-12-12T20:02:33Z",
+    }]);
+  });
+
   it("waits for the commit's analysis, then lists the ref's open alerts", async () => {
     const { api, calls } = fakeApi([[analysis(PREV, "js", 10), analysis(OLDER, "js", -100)], done]);
     const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api });
     assert.equal(r.status, "ok", r.message);
-    assert.deepEqual(r.alerts, [{ number: 4, severity: "high", rule: "js/xss", path: undefined, url: "u" }]);
+    assert.deepEqual(r.alerts, [{ number: 4, severity: "high", rule: "js/xss", url: "u" }]);
     // Two polls, then the recheck after listing alerts.
     assert.equal(calls.filter((c) => c.includes("&page=1")).length, 3);
   });
