@@ -25,6 +25,8 @@ export const MAX_ERROR_LENGTH = 600;
 const SECTION_LIMIT = 3000;
 
 const EXIT_CODE_LINE = /^Process completed with exit code \d+\.$/;
+const FAILED = new Set(["failure", "timed_out"]);
+const MAX_HEADER_LENGTH = 600;
 
 const truncate = (s, n) => (s.length <= n ? s : `${s.slice(0, n - 1)}…`);
 
@@ -58,14 +60,16 @@ export function slackEscape(text) {
  */
 export function collectFailures(jobs, api, repo, { maxJobs = MAX_JOBS } = {}) {
   return jobs
-    .filter((j) => j.conclusion === "failure")
+    .filter((j) => FAILED.has(j.conclusion))
     .map((j, i) => {
       const log = i < maxJobs ? api(`repos/${repo}/actions/jobs/${j.id}/logs`) : { ok: false };
-      return {
+      const failure = {
         job: j.name,
-        steps: (j.steps ?? []).filter((s) => s.conclusion === "failure").map((s) => s.name),
+        steps: (j.steps ?? []).filter((s) => FAILED.has(s.conclusion)).map((s) => s.name),
         errors: log.ok ? extractErrors(log.text) : [],
       };
+      if (j.conclusion === "timed_out") failure.timedOut = true;
+      return failure;
     });
 }
 
@@ -84,7 +88,11 @@ export function buildPayload({ prefix = "", workflowName, repoName, refName, run
   const shown = (failures ?? []).slice(0, MAX_JOBS);
   for (const f of shown) {
     const at = f.steps.length ? ` at ${f.steps.map((s) => `_${slackEscape(s)}_`).join(", ")}` : "";
-    let text = `*${slackEscape(f.job)}* failed${at}`;
+    // Bounded like the error lines, so a long job name or many failed steps
+    // cannot push the section past Slack's limit. Cut on the raw text, so an
+    // escape sequence is never split.
+    const header = `*${slackEscape(f.job)}* ${f.timedOut ? "timed out" : "failed"}${at}`;
+    let text = header.length > MAX_HEADER_LENGTH ? `${slackEscape(truncate(`${f.job} ${f.timedOut ? "timed out" : "failed"} at ${f.steps.join(", ")}`, MAX_HEADER_LENGTH))}` : header;
     for (const e of f.errors) {
       const line = `\n• ${slackEscape(e)}`;
       if (text.length + line.length > SECTION_LIMIT - 20) {
@@ -102,8 +110,8 @@ export function buildPayload({ prefix = "", workflowName, repoName, refName, run
   return { text: `${headline} for \`${repoName}\` on \`${refName}\``, blocks };
 }
 
-function gh(path) {
-  const run = (args) => spawnSync("gh", ["api", ...args, path], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+function gh(path, extra = []) {
+  const run = (args) => spawnSync("gh", ["api", ...extra, ...args, path], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
   // Job logs carry ANSI colours, which recent gh refuses to print without this
   // flag; older gh does not know the flag, so retry without it.
   let res = run(["--allow-escape-sequences"]);
@@ -117,9 +125,9 @@ function main() {
   const runUrl = `${env.GITHUB_SERVER_URL}/${repo}/actions/runs/${env.GITHUB_RUN_ID}`;
   let failures = null;
   try {
-    const res = gh(`repos/${repo}/actions/runs/${env.GITHUB_RUN_ID}/attempts/${env.GITHUB_RUN_ATTEMPT}/jobs?per_page=100`);
+    const res = gh(`repos/${repo}/actions/runs/${env.GITHUB_RUN_ID}/attempts/${env.GITHUB_RUN_ATTEMPT}/jobs?per_page=100`, ["--paginate", "--slurp"]);
     if (res.ok) {
-      const jobs = JSON.parse(res.text).jobs ?? [];
+      const jobs = JSON.parse(res.text).flatMap((page) => page.jobs ?? []);
       failures = collectFailures(jobs, gh, repo);
     } else {
       console.log(`::notice::Could not read the run's jobs (${res.message}); sending the link-only message. Grant the notify job actions: read for details.`);

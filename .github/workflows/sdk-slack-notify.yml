@@ -101,16 +101,19 @@ jobs:
         run: node .sdk-infra/.github/scripts/release-failure-summary.mjs
 
       - name: Send Slack notification
+        id: detailed
         if: ${{ env.SLACK_WEBHOOK_URL != '' && steps.summary.outcome == 'success' }}
+        # If Slack rejects the detailed message, the link-only one below still goes out.
+        continue-on-error: true
         uses: slackapi/slack-github-action@03ea5433c137af7c0495bc0cad1af10403fc800c # v3.0.2
         with:
           webhook: ${{ secrets.slack-webhook-url }}
           webhook-type: incoming-webhook
           payload-file-path: ${{ runner.temp }}/slack-payload.json
 
-      # The link-only message, if the summary could not be built.
+      # The link-only message, if the summary could not be built or Slack rejected it.
       - name: Send Slack notification (link only)
-        if: ${{ env.SLACK_WEBHOOK_URL != '' && steps.summary.outcome != 'success' }}
+        if: ${{ env.SLACK_WEBHOOK_URL != '' && (steps.summary.outcome != 'success' || steps.detailed.outcome == 'failure') }}
         uses: slackapi/slack-github-action@03ea5433c137af7c0495bc0cad1af10403fc800c # v3.0.2
         with:
           webhook: ${{ secrets.slack-webhook-url }}

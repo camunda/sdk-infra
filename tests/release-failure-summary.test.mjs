@@ -65,6 +65,14 @@ describe("collectFailures", () => {
     ]);
   });
 
+  it("includes timed-out jobs and steps", () => {
+    const timedOut = [{ id: 5, name: "Version & Publish", conclusion: "timed_out", steps: [{ name: "Publish", conclusion: "timed_out" }] }];
+    const failures = collectFailures(timedOut, () => ({ ok: true, text: "" }), "camunda/x");
+    assert.deepEqual(failures, [{ job: "Version & Publish", steps: ["Publish"], errors: [], timedOut: true }]);
+    const p = buildPayload({ workflowName: "Release", repoName: "r", refName: "main", runUrl: "u", failures });
+    assert.match(p.blocks[1].text.text, /\*Version &amp; Publish\* timed out at _Publish_/);
+  });
+
   it("reads logs only for the jobs the message shows", () => {
     const many = Array.from({ length: 8 }, (_, i) => ({ id: 10 + i, name: `job ${i}`, conclusion: "failure", steps: [] }));
     const calls = [];
@@ -105,6 +113,13 @@ describe("buildPayload", () => {
     const details = p.blocks[1].text.text;
     assert.match(details, /\*Security gate \/ gate\* failed at _Evaluate_/);
     assert.match(details, /• Code scanning alert #29 \(high\): &lt;script&gt; &amp; co/);
+  });
+
+  it("bounds the job and step header too", () => {
+    const steps = Array.from({ length: 20 }, (_, i) => `step ${i} ${"z".repeat(180)}`);
+    const p = buildPayload({ workflowName: "Release", repoName: "r", refName: "main", runUrl: "u", failures: [{ job: "j".repeat(400), steps, errors: ["boom"] }] });
+    for (const b of p.blocks) assert.ok(b.text.text.length <= 3000, `${b.text.text.length}`);
+    assert.match(p.blocks[1].text.text, /boom/);
   });
 
   it("stays within Slack's section limit", () => {
