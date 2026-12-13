@@ -7,6 +7,11 @@
 # Supports optional @group mentions for urgent notifications via
 # the `mention-group` input (Slack subteam/group ID).
 #
+# The message lists the run's failed jobs, their failed steps and each job's
+# error lines (for the security gate, the alerts that blocked the release).
+# That needs `actions: read` (to read the run) and `contents: read` (to check
+# out the helper script); without them the message is the link-only form.
+#
 # Usage:
 #   jobs:
 #     release:
@@ -15,6 +20,9 @@
 #     notify-release-failure:
 #       needs: [build, test, release]
 #       if: ${{ always() && contains(needs.*.result, 'failure') }}
+#       permissions:
+#         actions: read
+#         contents: read
 #       uses: camunda/sdk-infra/.github/workflows/sdk-slack-notify.yml@v1
 #       with:
 #         repo-name: orchestration-cluster-api-python
@@ -42,6 +50,11 @@ on:
         required: false
         default: ''
         type: string
+      sdk-infra-ref:
+        description: 'Ref of camunda/sdk-infra to load the message builder from.'
+        required: false
+        default: 'v1'
+        type: string
     secrets:
       slack-webhook-url:
         description: 'Slack Incoming Webhook URL'
@@ -63,8 +76,41 @@ jobs:
             echo "prefix=" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Send Slack notification
+      - name: Check out shared sdk-infra helpers
         if: ${{ env.SLACK_WEBHOOK_URL != '' }}
+        # Without contents: read the checkout fails; the link-only message still goes out.
+        continue-on-error: true
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          repository: camunda/sdk-infra
+          ref: ${{ inputs.sdk-infra-ref }}
+          path: .sdk-infra
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Summarise the failure
+        id: summary
+        if: ${{ env.SLACK_WEBHOOK_URL != '' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MENTION_PREFIX: ${{ steps.mention.outputs.prefix }}
+          WORKFLOW_NAME: ${{ inputs.workflow-name }}
+          REPO_NAME: ${{ inputs.repo-name }}
+          OUTPUT: ${{ runner.temp }}/slack-payload.json
+        run: node .sdk-infra/.github/scripts/release-failure-summary.mjs
+
+      - name: Send Slack notification
+        if: ${{ env.SLACK_WEBHOOK_URL != '' && steps.summary.outcome == 'success' }}
+        uses: slackapi/slack-github-action@03ea5433c137af7c0495bc0cad1af10403fc800c # v3.0.2
+        with:
+          webhook: ${{ secrets.slack-webhook-url }}
+          webhook-type: incoming-webhook
+          payload-file-path: ${{ runner.temp }}/slack-payload.json
+
+      # The link-only message, if the summary could not be built.
+      - name: Send Slack notification (link only)
+        if: ${{ env.SLACK_WEBHOOK_URL != '' && steps.summary.outcome != 'success' }}
         uses: slackapi/slack-github-action@03ea5433c137af7c0495bc0cad1af10403fc800c # v3.0.2
         with:
           webhook: ${{ secrets.slack-webhook-url }}
