@@ -301,4 +301,8 @@ test('release failure analysis guards cannot be defeated by pipefail or paginati
   const lists = text.match(/gh pr list[^\n]*/g) ?? [];
   assert.ok(lists.length >= 2, 'expected the analyse and publish open-PR checks');
   for (const l of lists) assert.match(l, /--limit \d{3,}/, `unpaginated: ${l}`);
+  // The fix was written unattended from untrusted logs: a person must review it.
+  const creates = text.match(/gh pr create[^\n]*/g) ?? [];
+  assert.equal(creates.length, 1);
+  assert.match(creates[0], /--draft/, 'fix PRs must be opened as drafts');
 });

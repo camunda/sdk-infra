@@ -68,7 +68,7 @@ test("the fix outcome is reported", () => {
     const p = buildAnalysisPayload({ analysis: "x", analyseResult: "success", runUrl: RUN, threaded: true, ...extra });
     return p.blocks.filter((b) => b.type === "context").map((b) => b.elements[0].text).join("");
   };
-  assert.match(ctx({ fix: "opened", prUrl: "https://github.com/camunda/x/pull/9" }), /<https:\/\/github.com\/camunda\/x\/pull\/9\|camunda\/x\/pull\/9>/);
+  assert.match(ctx({ fix: "opened", prUrl: "https://github.com/camunda/x/pull/9" }), /Opened a draft fix: <https:\/\/github.com\/camunda\/x\/pull\/9\|camunda\/x\/pull\/9>/);
   assert.match(ctx({ fix: "existing", existingPrUrl: "https://github.com/camunda/x/pull/8" }), /still open/);
   assert.match(ctx({ fix: "failed-checks", fixReason: "the verify commands failed on it" }), /did not open a PR: the verify commands failed/);
   assert.equal(ctx({ fix: "none" }), "");

@@ -632,7 +632,9 @@ jobs:
           ANALYSIS_FILE="$(find "${RUNNER_TEMP}/analysis" -name analysis.md | head -n1)" \
             node "${GITHUB_WORKSPACE}/.sdk-infra/.github/scripts/release-failure-analysis.mjs" pr-body "${RUNNER_TEMP}/pr-body.md"
 
-          url="$(gh pr create --repo "$GITHUB_REPOSITORY" --base "$BASE" --head "$BRANCH" \
+          # A draft: the change was written unattended by an agent that read untrusted
+          # logs, so a person reviews the diff before it can be merged.
+          url="$(gh pr create --draft --repo "$GITHUB_REPOSITORY" --base "$BASE" --head "$BRANCH" \
             --title "$(cat "${RUNNER_TEMP}/pr-title.txt")" --body-file "${RUNNER_TEMP}/pr-body.md")"
           echo "url=${url}" >> "$GITHUB_OUTPUT"
 

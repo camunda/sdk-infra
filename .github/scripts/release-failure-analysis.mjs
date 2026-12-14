@@ -110,7 +110,7 @@ export function buildAnalysisPayload({ analysis, analyseResult, fix, prUrl, exis
   }
 
   const fixLine = {
-    opened: prUrl ? `:wrench: Opened a fix: <${prUrl}|${prUrl.replace(/^https:\/\/github\.com\//, "")}>. Its verification passed; please review before merging.` : null,
+    opened: prUrl ? `:wrench: Opened a draft fix: <${prUrl}|${prUrl.replace(/^https:\/\/github\.com\//, "")}>. Its verify commands passed; review the diff before marking it ready.` : null,
     existing: existingPrUrl ? `:link: A fix PR from an earlier failure is still open: <${existingPrUrl}|${existingPrUrl.replace(/^https:\/\/github\.com\//, "")}>. No new fix was attempted.` : null,
     "failed-checks": `:warning: The agent drafted a fix but did not open a PR: ${slackEscape(fixReason || "its checks failed")}.`,
     error: ":warning: The agent drafted a fix, but pushing it or opening the PR failed. See the analysis run.",
@@ -132,7 +132,7 @@ export function buildPrBody({ analysis, runUrl, base }) {
   return [
     `Proposed by the release failure analysis after [this \`${base}\` release failed](${runUrl}).`,
     "",
-    "The repo's verify commands passed on this branch before it was opened. The analysis below was written by the Copilot CLI from the run's logs: check it, and the change, before merging.",
+    "This is a draft because an agent wrote it unattended, after reading the failed run's logs, which are untrusted. The repo's verify commands passed on it, but they only show it builds and the tests pass: review the diff itself, and the analysis below, before marking it ready.",
     "",
     "<details><summary>Analysis</summary>",
     "",
