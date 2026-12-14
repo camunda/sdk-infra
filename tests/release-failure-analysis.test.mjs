@@ -103,9 +103,17 @@ test("postMessage threads the reply and surfaces Slack errors", async () => {
 });
 
 test("postMessage gives up on a stalled Slack", async () => {
+  // Holds a timer, as a real request holds its socket: AbortSignal.timeout's own
+  // timer is unref'd and would not keep the event loop alive on its own.
   const stall = (_url, init) =>
-    new Promise((_, reject) => init.signal?.addEventListener("abort", () => reject(init.signal.reason)));
-  await assert.rejects(postMessage({ token: "t", channel: "C1", payload: {}, fetchImpl: stall, timeoutMs: 20 }), /timeout|aborted/i);
+    new Promise((_, reject) => {
+      const held = setTimeout(() => reject(new Error("still waiting after 5s")), 5000);
+      init.signal?.addEventListener("abort", () => {
+        clearTimeout(held);
+        reject(init.signal.reason);
+      });
+    });
+  await assert.rejects(postMessage({ token: "t", channel: "C1", payload: {}, fetchImpl: stall, timeoutMs: 20 }), { name: "TimeoutError" });
 });
 
 test("writeContext writes the failed jobs, their log tails and the last green commit", () => {
