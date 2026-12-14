@@ -149,7 +149,6 @@ jobs:
     outputs:
       fix-mode: ${{ steps.mode.outputs.fix-mode }}
       existing-pr-url: ${{ steps.mode.outputs.existing-pr-url }}
-      branch: ${{ steps.mode.outputs.branch }}
       base-sha: ${{ steps.mode.outputs.base-sha }}
       fix-status: ${{ steps.decide.outputs.status }}
       fix-reason: ${{ steps.decide.outputs.reason }}
@@ -203,11 +202,9 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          # Local only; `publish` names the pushed branch.
           branch="agent/release-fix-${GITHUB_RUN_ID}"
-          {
-            echo "branch=${branch}"
-            echo "base-sha=${GITHUB_SHA}"
-          } >> "$GITHUB_OUTPUT"
+          echo "base-sha=${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
 
           mode=true
           if [ "$OPEN_FIX_PR" != "true" ]; then
@@ -221,7 +218,7 @@ jobs:
           else
             # A fix from an earlier failure that nobody has merged yet: point at it
             # rather than open a second PR for what is probably the same cause.
-            existing="$(gh pr list --repo "$GITHUB_REPOSITORY" --base "$REF_NAME" --state open \
+            existing="$(gh pr list --repo "$GITHUB_REPOSITORY" --base "$REF_NAME" --state open --limit 1000 \
               --json url,headRefName,headRepositoryOwner \
               --jq "[.[] | select((.headRefName | startswith(\"agent/release-fix-\")) and .headRepositoryOwner.login == \"${GITHUB_REPOSITORY_OWNER}\")][0].url // empty")"
             if [ -n "$existing" ]; then
@@ -408,7 +405,9 @@ jobs:
           if [ -s /tmp/uncommitted-paths.txt ]; then
             reason="it left uncommitted changes"
             sed 's/^/  /' /tmp/uncommitted-paths.txt
-          elif git diff --name-only "${GITHUB_SHA}" HEAD | grep -q '^\.github/'; then
+          # A pathspec rather than `| grep -q`: under pipefail, grep exiting early can
+          # SIGPIPE git diff and turn a match into "no match".
+          elif [ -n "$(git diff --name-only "${GITHUB_SHA}" HEAD -- .github)" ]; then
             reason="it changes files under .github/, which the workflow cannot push"
           fi
           echo "reason=${reason}" >> "$GITHUB_OUTPUT"
@@ -570,7 +569,7 @@ jobs:
             echo "::error::The fix does not build on the failed commit ${BASE_SHA}."
             exit 1
           fi
-          if git diff --name-only "$BASE_SHA" "$sha" | grep -q '^\.github/'; then
+          if [ -n "$(git diff --name-only "$BASE_SHA" "$sha" -- .github)" ]; then
             echo "::error::The fix changes files under .github/."
             exit 1
           fi
@@ -610,12 +609,14 @@ jobs:
         env:
           APP_TOKEN: ${{ steps.app-token.outputs.token }}
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
-          BRANCH: ${{ needs.analyse.outputs.branch }}
+          # The attempt too: a re-run keeps the run ID, and a branch an earlier attempt
+          # pushed (its PR then failed or was closed) would reject the empty lease.
+          BRANCH: agent/release-fix-${{ github.run_id }}-${{ github.run_attempt }}
           SHA: ${{ steps.load.outputs.sha }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
-          existing="$(gh pr list --repo "$GITHUB_REPOSITORY" --base "$BASE" --state open \
+          existing="$(gh pr list --repo "$GITHUB_REPOSITORY" --base "$BASE" --state open --limit 1000 \
             --json url,headRefName,headRepositoryOwner \
             --jq "[.[] | select((.headRefName | startswith(\"agent/release-fix-\")) and .headRepositoryOwner.login == \"${GITHUB_REPOSITORY_OWNER}\")][0].url // empty")"
           if [ -n "$existing" ]; then

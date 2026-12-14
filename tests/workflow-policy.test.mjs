@@ -290,3 +290,15 @@ test('setup-sdk-toolchain turns off every cache when cache is false', () => {
   assert.match(byAction['actions/setup-java'], /cache: \$\{\{ inputs\.cache == 'true' && 'maven' \|\| '' \}\}/);
   assert.match(byAction['astral-sh/setup-uv'], /enable-cache: \$\{\{ inputs\.cache == 'true' && 'auto' \|\| 'false' \}\}/);
 });
+
+test('release failure analysis guards cannot be defeated by pipefail or pagination', () => {
+  const text = code(read('sdk-release-failure-analysis.yml'));
+  // Under pipefail, `grep -q` exiting early can SIGPIPE `git diff` and read a
+  // .github/ change as "none", letting it through to the push.
+  assert.doesNotMatch(text, /git diff[^\n|]*\|\s*grep -q/, 'path guards must not pipe git diff into grep -q');
+  assert.match(text, /git diff --name-only "\$BASE_SHA" "\$sha" -- \.github\)/, 'publish must refuse .github/ changes');
+  // gh pr list returns 30 PRs by default; an older open fix PR must still be found.
+  const lists = text.match(/gh pr list[^\n]*/g) ?? [];
+  assert.ok(lists.length >= 2, 'expected the analyse and publish open-PR checks');
+  for (const l of lists) assert.match(l, /--limit \d{3,}/, `unpaginated: ${l}`);
+});
