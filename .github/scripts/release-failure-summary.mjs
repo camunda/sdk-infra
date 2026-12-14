@@ -50,7 +50,13 @@ export function extractErrors(log, { max = MAX_ERRORS, maxLength = MAX_ERROR_LEN
 }
 
 export function slackEscape(text) {
-  return String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  return String(text)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    // A word joiner after "@" keeps a bare @here, @channel or @handle in log
+    // text from becoming a mention, however Slack parses the message.
+    .replace(/@(?=\w)/g, "@\u2060");
 }
 
 /**
@@ -107,7 +113,8 @@ export function buildPayload({ prefix = "", workflowName, repoName, refName, run
   if (hidden > 0) {
     blocks.push({ type: "section", text: { type: "mrkdwn", text: `…and ${hidden} more failed job(s); see the run.` } });
   }
-  return { text: `${headline} for \`${repoName}\` on \`${refName}\``, blocks };
+  // No name linking or full parsing: only the explicit mention in `prefix` pings.
+  return { text: `${headline} for \`${repoName}\` on \`${refName}\``, blocks, link_names: false, parse: "none" };
 }
 
 function gh(path, extra = []) {

@@ -47,6 +47,20 @@ describe("slackEscape", () => {
   });
 });
 
+describe("bare mentions", () => {
+  it("cannot ping from log text: @here, @channel, @everyone or a handle", () => {
+    const out = slackEscape("deploy @here and @channel, cc @everyone @emily.oram");
+    assert.doesNotMatch(out, /@(here|channel|everyone|emily)/);
+    assert.match(out, /@\u2060here/);
+  });
+
+  it("asks Slack not to link names in the payload", () => {
+    const p = buildPayload({ workflowName: "Release", repoName: "r", refName: "main", runUrl: "u", failures: [] });
+    assert.equal(p.link_names, false);
+    assert.equal(p.parse, "none");
+  });
+});
+
 describe("collectFailures", () => {
   const jobs = [
     { id: 1, name: "Security gate / collect", conclusion: "success", steps: [] },
