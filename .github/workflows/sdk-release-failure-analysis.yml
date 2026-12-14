@@ -54,7 +54,9 @@ on:
   workflow_call:
     inputs:
       language:
-        description: 'SDK language: js, python, csharp, go, rust, java, php or d.'
+        description: >-
+          SDK language. js, python, csharp, go, rust and java can get fix PRs; other
+          languages (php, d) have no shared toolchain setup and get the analysis only.
         required: true
         type: string
       repo-name:
@@ -195,6 +197,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           OPEN_FIX_PR: ${{ inputs.open-fix-pr }}
+          LANGUAGE: ${{ inputs.language }}
           HAS_VAULT: ${{ secrets.VAULT_ADDR != '' }}
           REF: ${{ github.ref }}
           REF_NAME: ${{ github.ref_name }}
@@ -209,6 +212,8 @@ jobs:
           mode=true
           if [ "$OPEN_FIX_PR" != "true" ]; then
             mode=false; echo "Fix PRs are turned off by the caller."
+          elif ! case "$LANGUAGE" in js|python|csharp|go|rust|java) true ;; *) false ;; esac; then
+            mode=false; echo "::notice::setup-sdk-toolchain does not support '${LANGUAGE}', so no fix can be verified; analysis only."
           elif [ "${REF#refs/heads/}" = "$REF" ]; then
             mode=false; echo "The release ran from ${REF}, not a branch; analysis only."
           elif [ "$HAS_VAULT" != "true" ]; then
@@ -238,6 +243,24 @@ jobs:
           # The agent runs here: a cache it saved would be restored by the
           # release jobs on this branch.
           cache: 'false'
+          # Prefetched below instead, where a failure is allowed: a broken
+          # dependency install may be the very failure to fix.
+          install-dependencies: 'false'
+
+      - name: Prefetch dependencies
+        id: deps
+        if: steps.toolchain.outcome == 'success'
+        continue-on-error: true
+        env:
+          LANGUAGE: ${{ inputs.language }}
+        run: |
+          set -euo pipefail
+          case "$LANGUAGE" in
+            js) npm ci ;;
+            python) uv sync --all-extras --dev ;;
+            go) go mod download ;;
+            *) echo "Nothing to prefetch for ${LANGUAGE}." ;;
+          esac
 
       - name: Install Copilot CLI
         env:
@@ -257,6 +280,7 @@ jobs:
           FIX_MODE: ${{ steps.mode.outputs.fix-mode == 'true' && steps.toolchain.outcome == 'success' }}
           EXISTING_PR_URL: ${{ steps.mode.outputs.existing-pr-url }}
           LAST_GREEN_SHA: ${{ steps.context.outputs.last-green-sha }}
+          DEPS_OUTCOME: ${{ steps.deps.outcome }}
           WORKFLOW_REF: ${{ github.workflow_ref }}
         run: |
           set -euo pipefail
@@ -338,6 +362,10 @@ jobs:
           - Finish by running these commands; the PR is opened only if they all pass:
           PROMPT_FIX
               printf '%s\n\n' "$(printf '%s' "$VERIFY_COMMANDS" | sed 's/^/      /')"
+              if [ "$DEPS_OUTCOME" = "failure" ]; then
+                echo "  Note: installing the project's dependencies failed in this job (see its log)."
+                echo "  That may be part of the failure, and the verify commands may need it fixed."
+              fi
               echo "  Say in your analysis whether you committed a fix."
             else
               echo "Do not commit anything: this run is analysis only."

@@ -94,16 +94,19 @@ function escapeBounded(text, max) {
  */
 export function buildAnalysisPayload({ analysis, analyseResult, fix, prUrl, existingPrUrl, fixReason, runUrl, repoName, refName, threaded }) {
   const blocks = [];
+  // `verbatim` stops Slack auto-linking bare URLs and names in the text; the
+  // payload's `parse: "none"` does not reach into blocks.
+  const section = (text) => ({ type: "section", text: { type: "mrkdwn", text, verbatim: true } });
   const context = threaded ? "" : ` for \`${repoName}\` on \`${refName}\` (<${runUrl}|run>)`;
   const headline = `:robot_face: *Release failure analysis*${context}`;
-  blocks.push({ type: "section", text: { type: "mrkdwn", text: headline } });
+  blocks.push(section(headline));
 
   const body = analysis && analysis.trim() ? escapeBounded(analysis, MAX_ANALYSIS_LENGTH) : null;
   if (body) {
-    for (const part of chunk(body)) blocks.push({ type: "section", text: { type: "mrkdwn", text: part } });
+    for (const part of chunk(body)) blocks.push(section(part));
   } else {
     const why = analyseResult === "success" ? "The agent finished without writing an analysis." : "The analysis job did not complete.";
-    blocks.push({ type: "section", text: { type: "mrkdwn", text: `${why} See the <${runUrl}|workflow run>.` } });
+    blocks.push(section(`${why} See the <${runUrl}|workflow run>.`));
   }
 
   const fixLine = {
@@ -112,7 +115,7 @@ export function buildAnalysisPayload({ analysis, analyseResult, fix, prUrl, exis
     "failed-checks": `:warning: The agent drafted a fix but did not open a PR: ${slackEscape(fixReason || "its checks failed")}.`,
     error: ":warning: The agent drafted a fix, but pushing it or opening the PR failed. See the analysis run.",
   }[fix];
-  if (fixLine) blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: fixLine }] });
+  if (fixLine) blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: fixLine, verbatim: true }] });
 
   const text = threaded ? "Release failure analysis" : `Release failure analysis for ${repoName} on ${refName}`;
   return { text, blocks, link_names: false, parse: "none", unfurl_links: false, unfurl_media: false };
@@ -142,14 +145,20 @@ export function buildPrBody({ analysis, runUrl, base }) {
   ].join("\n");
 }
 
-/** Post with chat.postMessage. Returns the message `ts`. */
-export async function postMessage({ token, channel, threadTs, payload, fetchImpl = fetch }) {
+export const POST_TIMEOUT_MS = 10_000;
+
+/**
+ * Post with chat.postMessage. Returns the message `ts`. Bounded, so a stalled
+ * Slack leaves the notify job time for its webhook fallback.
+ */
+export async function postMessage({ token, channel, threadTs, payload, fetchImpl = fetch, timeoutMs = POST_TIMEOUT_MS }) {
   const body = { ...payload, channel };
   if (threadTs) body.thread_ts = threadTs;
   const res = await fetchImpl("https://slack.com/api/chat.postMessage", {
     method: "POST",
     headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json; charset=utf-8" },
     body: JSON.stringify(body),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
   if (!data.ok) {
@@ -193,13 +202,16 @@ export function writeContext(dir, { env = process.env, api = gh } = {}) {
     files.push({ job: j.name, file: `logs/${name}` });
   }
 
-  // The commit this workflow last ran green on for this branch, so the agent can
-  // diff what changed since. Best effort: the run may be the first one.
+  // The commit this workflow last ran green on for this branch before the failed
+  // run, so the agent can diff what changed since. Bounded by the failed run's
+  // creation time: a newer green run (a queued analysis, or a re-run of an old
+  // failure) would hide the regression. Best effort: the run may be the first.
   let lastGreen = null;
   const runRes = api(`repos/${repo}/actions/runs/${runId}`);
   if (runRes.ok) {
     const run = JSON.parse(runRes.text);
-    const q = `repos/${repo}/actions/workflows/${run.workflow_id}/runs?branch=${encodeURIComponent(run.head_branch ?? "")}&status=success&per_page=1`;
+    const before = run.created_at ? `&created=${encodeURIComponent(`<${run.created_at}`)}` : "";
+    const q = `repos/${repo}/actions/workflows/${run.workflow_id}/runs?branch=${encodeURIComponent(run.head_branch ?? "")}&status=success${before}&per_page=1`;
     const greenRes = api(q);
     if (greenRes.ok) lastGreen = JSON.parse(greenRes.text).workflow_runs?.[0]?.head_sha ?? null;
   }

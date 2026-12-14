@@ -43,6 +43,10 @@ test("the analysis is escaped so it cannot mention or link", () => {
   assert.match(text, /@\u2060here/);
   assert.equal(payload.link_names, false);
   assert.equal(payload.parse, "none");
+  // parse: "none" does not reach blocks; verbatim stops bare URLs auto-linking.
+  for (const b of payload.blocks) {
+    for (const t of b.type === "context" ? b.elements : [b.text]) assert.equal(t.verbatim, true);
+  }
 });
 
 test("a threaded reply omits the repo context, a standalone message names it", () => {
@@ -98,6 +102,12 @@ test("postMessage threads the reply and surfaces Slack errors", async () => {
   await assert.rejects(postMessage({ token: "t", channel: "C1", payload: {}, fetchImpl: bad }), /missing_scope \(needed: chat:write/);
 });
 
+test("postMessage gives up on a stalled Slack", async () => {
+  const stall = (_url, init) =>
+    new Promise((_, reject) => init.signal?.addEventListener("abort", () => reject(init.signal.reason)));
+  await assert.rejects(postMessage({ token: "t", channel: "C1", payload: {}, fetchImpl: stall, timeoutMs: 20 }), /timeout|aborted/i);
+});
+
 test("writeContext writes the failed jobs, their log tails and the last green commit", () => {
   const dir = mkdtempSync(join(tmpdir(), "rfa-"));
   const jobs = [
@@ -109,14 +119,15 @@ test("writeContext writes the failed jobs, their log tails and the last green co
     calls.push(path);
     if (path.includes("/attempts/")) return { ok: true, text: JSON.stringify([{ jobs }]) };
     if (path.endsWith("/jobs/2/logs")) return { ok: true, text: "2026-12-15T00:00:00Z ##[error]Code scanning alert #28\nlast line\n" };
-    if (path.endsWith("/runs/7")) return { ok: true, text: JSON.stringify({ workflow_id: 99, head_branch: "stable/10" }) };
+    if (path.endsWith("/runs/7")) return { ok: true, text: JSON.stringify({ workflow_id: 99, head_branch: "stable/10", created_at: "2026-12-15T00:00:00Z" }) };
     if (path.includes("/workflows/99/runs")) return { ok: true, text: JSON.stringify({ workflow_runs: [{ head_sha: "abc" }] }) };
     return { ok: false, message: "unexpected" };
   };
   const env = { GITHUB_REPOSITORY: "camunda/x", GITHUB_RUN_ID: "7", GITHUB_RUN_ATTEMPT: "1", GITHUB_SERVER_URL: "https://github.com", GITHUB_SHA: "def", GITHUB_REF_NAME: "stable/10" };
   const { lastGreen } = writeContext(dir, { env, api });
   assert.equal(lastGreen, "abc");
-  assert.ok(calls.some((c) => c.includes("branch=stable%2F10&status=success")));
+  // Only green runs from before the failed one: a newer one would hide the regression.
+  assert.ok(calls.some((c) => c.includes("branch=stable%2F10&status=success&created=%3C2026-12-15T00%3A00%3A00Z")), calls.join("\n"));
   assert.equal(calls.filter((c) => c.endsWith("/jobs/2/logs")).length, 1, "each log is fetched once");
   assert.match(readFileSync(join(dir, "summary.txt"), "utf8"), /Job "Security gate \/ gate" failed at step\(s\): "Evaluate"\n    error: Code scanning alert #28/);
   const [log] = readdirSync(join(dir, "logs"));
