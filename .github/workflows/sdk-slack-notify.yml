@@ -110,6 +110,8 @@ jobs:
           webhook: ${{ secrets.slack-webhook-url }}
           webhook-type: incoming-webhook
           payload-file-path: ${{ runner.temp }}/slack-payload.json
+          # The action ignores a rejected send by default; fail the step so the fallback runs.
+          errors: true
 
       # The link-only message, if the summary could not be built or Slack rejected it.
       - name: Send Slack notification (link only)
