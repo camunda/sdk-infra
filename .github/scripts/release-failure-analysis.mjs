@@ -117,7 +117,7 @@ export function buildAnalysisPayload({ analysis, analyseResult, fix, prUrl, exis
   }[fix];
   if (fixLine) blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: fixLine, verbatim: true }] });
 
-  const text = threaded ? "Release failure analysis" : `Release failure analysis for ${repoName} on ${refName}`;
+  const text = notificationText({ analysis, fix, prUrl, existingPrUrl, fixReason, repoName, refName, threaded });
   return { text, blocks, link_names: false, parse: "none", unfurl_links: false, unfurl_media: false };
 }
 
@@ -143,6 +143,32 @@ export function buildPrBody({ analysis, runUrl, base }) {
     "</details>",
     "",
   ].join("\n");
+}
+
+export const MAX_NOTIFICATION_LENGTH = 300;
+
+/**
+ * The message's top-level `text`: what notifications and screen readers get
+ * instead of the blocks. The analysis's first line (normally its cause) and the
+ * fix outcome, without formatting, cut on the raw text and then escaped.
+ */
+export function notificationText({ analysis, fix, prUrl, existingPrUrl, fixReason, repoName, refName, threaded }) {
+  const head = threaded ? "Release failure analysis" : `Release failure analysis for ${repoName} on ${refName}`;
+  const short = (url) => String(url ?? "").replace(/^https:\/\/github\.com\//, "");
+  const outcome = {
+    opened: prUrl ? `draft fix PR opened: ${short(prUrl)}` : null,
+    existing: existingPrUrl ? `earlier fix PR still open: ${short(existingPrUrl)}` : null,
+    "failed-checks": `fix drafted but not opened: ${fixReason || "its checks failed"}`,
+    error: "fix drafted but opening the PR failed",
+  }[fix];
+  const first = String(analysis ?? "")
+    .split("\n")
+    .map((l) => l.replace(/[*_`~]/g, "").replace(/\s+/g, " ").trim())
+    .find(Boolean);
+  let detail = [first, outcome].filter(Boolean).join(" | ");
+  const room = MAX_NOTIFICATION_LENGTH - head.length - 2;
+  if (detail.length > room) detail = `${detail.slice(0, room - 1)}…`;
+  return detail ? `${head}: ${slackEscape(detail)}` : head;
 }
 
 export const POST_TIMEOUT_MS = 10_000;

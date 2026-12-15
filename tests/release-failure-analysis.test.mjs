@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  MAX_NOTIFICATION_LENGTH,
   buildAnalysisPayload,
   buildPrBody,
   chunk,
@@ -143,4 +144,22 @@ test("writeContext writes the failed jobs, their log tails and the last green co
   assert.equal(readFileSync(join(dir, "logs", log), "utf8"), "##[error]Code scanning alert #28\nlast line\n");
   const meta = JSON.parse(readFileSync(join(dir, "meta.json"), "utf8"));
   assert.equal(meta.lastGreenSha, "abc");
+});
+
+test("the notification text carries the cause and fix outcome, escaped and bounded", () => {
+  const p = buildAnalysisPayload({
+    analysis: "\n*Cause:* the <!channel> `strct` typo @here\n*Evidence:* ...",
+    analyseResult: "success",
+    fix: "opened",
+    prUrl: "https://github.com/camunda/x/pull/9",
+    runUrl: RUN,
+    threaded: true,
+  });
+  assert.equal(p.text, "Release failure analysis: Cause: the &lt;!channel&gt; strct typo @\u2060here | draft fix PR opened: camunda/x/pull/9");
+  const long = buildAnalysisPayload({ analysis: "&".repeat(1000), analyseResult: "success", fix: "none", runUrl: RUN, repoName: "r", refName: "main", threaded: false });
+  assert.ok(long.text.startsWith("Release failure analysis for r on main: &amp;"));
+  assert.ok(long.text.replace(/&amp;/g, "&").length <= MAX_NOTIFICATION_LENGTH);
+  assert.match(long.text, /&amp;…$/, "cut before escaping, so no entity is split");
+  const empty = buildAnalysisPayload({ analysis: "", analyseResult: "failure", fix: "none", runUrl: RUN, threaded: true });
+  assert.equal(empty.text, "Release failure analysis");
 });
