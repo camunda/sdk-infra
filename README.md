@@ -335,6 +335,12 @@ module.exports = require('@camunda8/sdk-infra/configs/commitlint.config.base.cjs
 // release.config.cjs
 const base = require('@camunda8/sdk-infra/configs/release.config.base.cjs');
 module.exports = { ...base, plugins: [...base.plugins, /* language-specific */] };
+
+// release.config.cjs, tag-only: nothing is committed to the release branch
+module.exports = base._helpers.tagOnly({
+  ...base,
+  plugins: [...base._helpers.plugins({ changelog: false }), /* language-specific, no @semantic-release/git */],
+});
 ```
 
 ## Local development tools
