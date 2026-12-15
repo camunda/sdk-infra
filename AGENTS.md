@@ -69,8 +69,30 @@ sdk-infra
 
 #### Shared configs
 
-- **`configs/release.config.base.cjs`** — Semantic-release base config with the branch-role-swapping model. SDK repos import this base and append language-specific plugins. Exports `_helpers` for SDK-specific configs to reuse computed branch context.
+- **`configs/release.config.base.cjs`** — Semantic-release base config with the branch-role-swapping model. SDK repos import this base and append language-specific plugins. Exports `_helpers` for SDK-specific configs to reuse computed branch context, plus the tag-only helpers below.
 - **`configs/commitlint.config.base.cjs`** — Commitlint base rules (conventional commits, subject length, no PascalCase). SDK repos can import directly or extend with overrides.
+
+#### Tag-only releases
+
+A tag-only release commits nothing to the release branch: semantic-release tags the commit
+the workflow ran on, pushes the tag and its note, and the publish step stamps the version
+into the workspace only (camunda/sdk-infra#157). An SDK opts in with
+`_helpers.plugins({ changelog: false })` (the base plugins without
+`@semantic-release/changelog`) and wraps its config in `_helpers.tagOnly(config)`, which
+throws at load time if `@semantic-release/git` or `@semantic-release/changelog` is still
+configured. Release notes live only in GitHub Releases. Points that matter:
+
+- **The tag must stay on the branch.** semantic-release finds the previous release with
+  `git tag --merged <branch>`, so a version-stamp commit made off the branch and tagged
+  would be invisible to the next run. Packages served from git source at the tag (PHP, D)
+  derive their version at runtime or build time instead.
+- **A moved branch stands down green.** semantic-release's auth check pushes the run's
+  commit with `--dry-run`; once the branch has moved on that is not a fast-forward, so it
+  logs "the local branch is behind the remote one" and exits 0 without releasing. The
+  newer push's run releases instead.
+- **Serialise release runs per branch** (a `concurrency` group without
+  `cancel-in-progress`). Two runs that overlap before either has tagged would compute the
+  same version.
 
 #### Branch-role-swapping model
 

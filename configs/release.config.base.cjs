@@ -13,6 +13,24 @@
 //       // ... other language-specific plugins
 //     ],
 //   };
+//
+// Tag-only releases (nothing is committed or pushed to the release branch;
+// semantic-release only tags the commit it ran on):
+//   const base = require('@camunda8/sdk-infra/configs/release.config.base.cjs');
+//   module.exports = base._helpers.tagOnly({
+//     ...base,
+//     plugins: [
+//       ...base._helpers.plugins({ changelog: false }),
+//       ['@semantic-release/npm', { npmPublish: true }],
+//       '@semantic-release/github',
+//     ],
+//   });
+//
+// Language files carrying the version (package.json, .csproj, pom.xml) are
+// stamped in the workspace by the publish step only, so the tag must stay on
+// the branch: semantic-release finds the previous release with
+// `git tag --merged <branch>`, and a tag on a commit off the branch is invisible
+// to the next run.
 
 // ---------------------------------------------------------------------------
 // Helper functions (exported for SDK-specific configs to reuse)
@@ -52,6 +70,46 @@ function maintenanceBranchConfig(branchName, major) {
     range: `${major}.x`,
     channel: stableDistTagForMajor(major),
   };
+}
+
+// The analysis and notes plugins every SDK shares. `changelog: false` leaves out
+// @semantic-release/changelog, whose CHANGELOG.md only reaches the repo through
+// a commit to the release branch; tag-only releases rely on GitHub Releases.
+function basePlugins({ changelog = true } = {}) {
+  return [
+    [
+      '@semantic-release/commit-analyzer',
+      {
+        releaseRules: [
+          { type: 'feat', release: 'minor' },
+          { type: 'fix', release: 'patch' },
+          { type: 'perf', release: 'patch' },
+          { type: 'revert', release: 'patch' },
+          { breaking: true, release: 'major' },
+        ],
+      },
+    ],
+    '@semantic-release/release-notes-generator',
+    ...(changelog ? ['@semantic-release/changelog'] : []),
+  ];
+}
+
+// Plugins that write to the release branch. A tag-only config must not use them.
+const BRANCH_WRITING_PLUGINS = ['@semantic-release/git', '@semantic-release/changelog'];
+
+// Returns `config` unchanged, or throws when it would still write to the release
+// branch, so a half-migrated config fails when semantic-release loads it rather
+// than pushing a commit the branch rules reject.
+function tagOnly(config) {
+  const names = (config.plugins || []).map((p) => (Array.isArray(p) ? p[0] : p));
+  const offending = names.filter((n) => BRANCH_WRITING_PLUGINS.includes(n));
+  if (offending.length) {
+    throw new Error(
+      `tag-only release config must not use ${offending.join(', ')}: ` +
+        'they commit to the release branch. Use _helpers.plugins({ changelog: false }).',
+    );
+  }
+  return config;
 }
 
 function dedupeBranches(branches) {
@@ -133,25 +191,12 @@ module.exports = {
   ]),
 
   // Base plugins — SDK repos append language-specific plugins after these.
-  plugins: [
-    [
-      '@semantic-release/commit-analyzer',
-      {
-        releaseRules: [
-          { type: 'feat', release: 'minor' },
-          { type: 'fix', release: 'patch' },
-          { type: 'perf', release: 'patch' },
-          { type: 'revert', release: 'patch' },
-          { breaking: true, release: 'major' },
-        ],
-      },
-    ],
-    '@semantic-release/release-notes-generator',
-    '@semantic-release/changelog',
-  ],
+  plugins: basePlugins(),
 
   // Export helpers for SDK-specific configs
   _helpers: {
+    plugins: basePlugins,
+    tagOnly,
     currentBranchName,
     stableMajorFromBranch,
     stableDistTagForMajor,
