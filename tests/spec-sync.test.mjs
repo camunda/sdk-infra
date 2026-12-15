@@ -235,7 +235,7 @@ describe('sdk-spec-sync.yml refresh step', { skip: !hasYq && 'yq is not installe
       cwd: r.dir,
       encoding: 'utf8',
       env: {
-        ...process.env, BASE: 'main', BRANCH: 'spec-sync/main', START: start, LEASE: '', BASE_SHA: start,
+        ...process.env, BASE: 'main', BRANCH: 'spec-sync/main', START: start, LEASE: '', OPEN_PR: '', BASE_SHA: start,
         OUT: out, RUNNER_TEMP: tmp,
         GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t',
       },
@@ -254,7 +254,8 @@ describe('sdk-spec-sync.yml refresh step', { skip: !hasYq && 'yq is not installe
   it('reports unchanged when upstream matches the committed spec', () => {
     const r = repoWithOrigin();
     const start = r.git('rev-parse', 'HEAD');
-    const { status } = run(r, { start, upstream: '{}', regenerate: 'true' });
+    const { res, status } = run(r, { start, upstream: '{}', regenerate: 'true' });
+    assert.equal(res.status, 0, res.stdout + res.stderr);
     assert.equal(status.status, 'unchanged');
     r.cleanup();
   });
@@ -490,5 +491,20 @@ esac
     assert.equal(res.status, 0, output);
     assert.doesNotMatch(gh, /--title/);
     assert.match(gh, /--add-label agent-hold/);
+  });
+
+  it('classifies against the merge base, so operations the base gained meanwhile do not read as removed', () => {
+    const c = setup();
+    const main = c.git(c.work, 'rev-parse', 'origin/main');
+    result(c, { from: main, files: { 'src/gen/a.ts': '2' } });
+    // The base gains an operation after the refresh started.
+    c.git(c.work, 'checkout', '-q', '-B', 'moved', main);
+    writeFileSync(path.join(c.work, 'external-spec/bundled/rest-api.bundle.json'), SPEC({ '/widgets': OP }));
+    c.git(c.work, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qam', 'base gains an operation');
+    c.git(c.work, 'push', '-q', 'origin', 'HEAD:main');
+    const { res, gh, output } = publish(c);
+    assert.equal(res.status, 0, output);
+    assert.doesNotMatch(gh, /agent-hold|BREAKING/);
+    assert.match(gh, /^pr create .*--title chore\(gen\): sync upstream spec/m);
   });
 });

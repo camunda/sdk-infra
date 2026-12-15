@@ -479,8 +479,11 @@ jobs:
           # so a reconcile run on an unchanged branch is a no-op. Sets DESCRIBED_PR,
           # DESCRIBED_KIND and DESCRIBED_TITLE.
           describe_pr() {
-            local base=$1 branch=$2 sha=$3 pr=$4 kind title summary_body body current
-            git show "origin/${base}:${SPEC_PATH}" > "${RUNNER_TEMP}/old.json" || return 1
+            local base=$1 branch=$2 sha=$3 pr=$4 kind title summary_body body current fork
+            # Against the merge base, not the base's tip: a base that moved since the refresh
+            # would otherwise show its new operations as removed by this PR.
+            fork="$(git merge-base "origin/${base}" "$sha")" || return 1
+            git show "${fork}:${SPEC_PATH}" > "${RUNNER_TEMP}/old.json" || return 1
             git show "${sha}:${SPEC_PATH}" > "${RUNNER_TEMP}/new.json" || return 1
             node .sdk-infra/scripts/spec-diff.mjs --old "${RUNNER_TEMP}/old.json" --new "${RUNNER_TEMP}/new.json" \
               > "${RUNNER_TEMP}/class.json" || return 1
