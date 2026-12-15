@@ -43,30 +43,43 @@ const MAX_LISTED = 30;
 
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 
-/** JSON with object keys sorted, so key order never reads as a change. */
-export function canonical(value) {
-  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
-  if (isObj(value)) return `{${Object.keys(value).sort().map((k) => `${JSON.stringify(k)}:${canonical(value[k])}`).join(',')}}`;
+// Lists whose order does not change what a schema accepts.
+const UNORDERED_KEYS = new Set(['allOf', 'anyOf', 'oneOf', 'required']);
+
+/** JSON with object keys sorted, so key order never reads as a change, and unordered lists sorted. */
+export function canonical(value, key) {
+  if (Array.isArray(value)) {
+    const items = value.map((v) => canonical(v));
+    if (UNORDERED_KEYS.has(key)) items.sort();
+    return `[${items.join(',')}]`;
+  }
+  if (isObj(value)) return `{${Object.keys(value).sort().map((k) => `${JSON.stringify(k)}:${canonical(value[k], k)}`).join(',')}}`;
   return JSON.stringify(value);
 }
 
 // Keys whose values are data, not spec structure: kept verbatim, so a "description"
 // key inside a default value or an extension payload is never taken for documentation.
-const LITERAL_KEYS = new Set(['default', 'enum', 'const']);
+const LITERAL_KEYS = new Set(['default', 'enum', 'const', 'mapping']);
 const isLiteral = (k) => LITERAL_KEYS.has(k) || k.startsWith('x-');
 
+// Keys whose value is a map from user-chosen names (property names, media types, link
+// names, header names, ...) to objects, so an entry may be called "description".
+const MAP_KEYS = new Set(['properties', 'patternProperties', 'dependentSchemas', '$defs', 'definitions',
+  'paths', 'responses', 'content', 'headers', 'encoding', 'links', 'callbacks', 'parameters',
+  'schemas', 'requestBodies', 'securitySchemes', 'variables']);
+
 /**
- * `value` without documentation keys, at any depth. Property names are kept even when
- * one is "description", and literal values (defaults, enums, consts, x-* payloads)
- * are kept whole.
+ * `value` without documentation keys, at any depth. Entries of name maps are kept even
+ * when one is called "description", and literal values (defaults, enums, consts,
+ * discriminator mappings, x-* payloads) are kept whole.
  */
-export function stripDocs(value, inProperties = false) {
+export function stripDocs(value, inMap = false) {
   if (Array.isArray(value)) return value.map((v) => stripDocs(v));
   if (!isObj(value)) return value;
   const out = {};
   for (const [k, v] of Object.entries(value)) {
-    if (!inProperties && DOC_KEYS.has(k)) continue;
-    out[k] = !inProperties && isLiteral(k) ? v : stripDocs(v, !inProperties && k === 'properties');
+    if (!inMap && DOC_KEYS.has(k)) continue;
+    out[k] = !inMap && isLiteral(k) ? v : stripDocs(v, !inMap && MAP_KEYS.has(k));
   }
   return out;
 }
@@ -125,8 +138,13 @@ export function schemaUsage(spec) {
       seen.add(ref);
       const target = resolvePointer(spec, ref);
       if (target !== undefined) todo.push(...refsIn(target));
+      // A reference into a schema (#/components/schemas/Envelope/properties/payload)
+      // uses the enclosing component too.
+      if (ref.startsWith(SCHEMA_REF)) todo.push(`${SCHEMA_REF}${ref.slice(SCHEMA_REF.length).split('/')[0]}`);
     }
-    return new Set([...seen].filter((r) => r.startsWith(SCHEMA_REF)).map((r) => r.slice(SCHEMA_REF.length)));
+    const decode = (seg) => decodeURIComponent(seg).replace(/~1/g, '/').replace(/~0/g, '~');
+    return new Set([...seen].filter((r) => r.startsWith(SCHEMA_REF) && !r.slice(SCHEMA_REF.length).includes('/'))
+      .map((r) => decode(r.slice(SCHEMA_REF.length))));
   };
   const request = new Set();
   const response = new Set();
@@ -146,7 +164,8 @@ const RESPONSE_ONLY = 'response';
 
 function operations(spec) {
   const ops = new Map();
-  for (const [path, item] of Object.entries(spec.paths ?? {})) {
+  for (const [path, raw] of Object.entries(spec.paths ?? {})) {
+    const item = deref(spec, raw);
     if (!isObj(item)) continue;
     for (const method of METHODS) {
       if (isObj(item[method])) ops.set(`${method.toUpperCase()} ${path}`, { op: item[method], item });
@@ -172,14 +191,31 @@ const CONSTRAINT_KEYS = ['type', 'enum', 'const', 'format', 'pattern', 'minimum'
   'exclusiveMinimum', 'exclusiveMaximum', 'minLength', 'maxLength', 'minItems', 'maxItems',
   'uniqueItems', 'minProperties', 'maxProperties', 'not', 'oneOf', 'anyOf', 'allOf'];
 
-/** True if a schema rejects some values: it requires properties or constrains a value. */
-function constrainsValues(schema, seen = new Set()) {
-  if (!isObj(schema) || seen.has(schema)) return false;
+/** The constraints, required names and properties a schema and its allOf members declare. */
+function declared(schema, acc = { keys: {}, required: new Set(), properties: {} }, seen = new Set()) {
+  schema = deref(specs.new, schema);
+  if (!isObj(schema) || seen.has(schema)) return acc;
   seen.add(schema);
-  if ((schema.required ?? []).length) return true;
-  if (CONSTRAINT_KEYS.some((k) => k in schema && k !== 'allOf')) return true;
-  if (schema.additionalProperties === false) return true;
-  return (schema.allOf ?? []).some((m) => constrainsValues(deref(specs.new, m), seen));
+  for (const k of CONSTRAINT_KEYS) if (k in schema && !SCHEMA_LISTS.includes(k)) acc.keys[k] ??= canonical(schema[k]);
+  if ('additionalProperties' in schema) acc.keys.additionalProperties ??= canonical(schema.additionalProperties);
+  for (const r of schema.required ?? []) acc.required.add(r);
+  for (const [n, v] of Object.entries(schema.properties ?? {})) acc.properties[n] ??= v;
+  for (const m of schema.allOf ?? []) declared(m, acc, seen);
+  return acc;
+}
+
+/**
+ * True if allOf member `member` rejects a value that `existing` (the schema plus its
+ * other members) accepts: it requires a name, or sets a constraint, that is not already
+ * declared, or redefines an existing property.
+ */
+function constrainsBeyond(member, existing) {
+  const m = declared(member);
+  if ([...m.required].some((r) => !existing.required.has(r))) return true;
+  if (Object.entries(m.keys).some(([k, v]) => existing.keys[k] !== v)) return true;
+  if (Object.entries(m.properties).some(([n, v]) => n in existing.properties && !same(v, existing.properties[n]))) return true;
+  const member0 = deref(specs.new, member);
+  return ['oneOf', 'anyOf', 'not'].some((k) => isObj(member0) && k in member0);
 }
 
 function compareSchema(a, b, where, add, dir, seen = new Set()) {
@@ -187,14 +223,15 @@ function compareSchema(a, b, where, add, dir, seen = new Set()) {
   if (!isObj(a) || !isObj(b)) return add('fix', `${where}: changed`);
 
   // A different reference, or a switch between inline and $ref: compare what each side
-  // resolves to. The pair of references guards against recursive schemas.
+  // resolves to. Pairs of resolved schema objects already being compared guard against
+  // recursive schemas; distinct inline schemas are distinct objects, so still compared.
   if (a.$ref !== b.$ref) {
-    const pair = `${a.$ref ?? '(inline)'} -> ${b.$ref ?? '(inline)'}`;
     add('fix', `${where}: now ${b.$ref ? `refers to ${b.$ref}` : 'an inline schema'}`);
-    if (seen.has(pair)) return;
     const ra = deref(specs.old, a);
     const rb = deref(specs.new, b);
-    if (isObj(ra) && isObj(rb) && !(ra.$ref || rb.$ref)) compareSchema(ra, rb, where, add, dir, new Set([...seen, pair]));
+    if (!isObj(ra) || !isObj(rb) || ra.$ref || rb.$ref) return;
+    if ([...seen].some(([x, y]) => x === ra && y === rb)) return;
+    compareSchema(ra, rb, where, add, dir, new Set([...seen, [ra, rb]]));
     return;
   }
   if (JSON.stringify(a.type) !== JSON.stringify(b.type)) {
@@ -229,8 +266,8 @@ function compareSchema(a, b, where, add, dir, seen = new Set()) {
   }
 
   if (Array.isArray(a.enum) || Array.isArray(b.enum)) {
-    const aEnum = (a.enum ?? []).map(canonical);
-    const bEnum = (b.enum ?? []).map(canonical);
+    const aEnum = (a.enum ?? []).map((v) => canonical(v));
+    const bEnum = (b.enum ?? []).map((v) => canonical(v));
     const removed = aEnum.filter((v) => !bEnum.includes(v));
     const added = bEnum.filter((v) => !aEnum.includes(v));
     if (removed.length) add('breaking', `${where}: enum values removed: ${removed.join(', ')}`);
@@ -250,17 +287,25 @@ function compareSchema(a, b, where, add, dir, seen = new Set()) {
     add(breaking ? 'breaking' : 'fix', `${where}: additionalProperties ${apA} -> ${apB}`);
   }
   for (const key of SCHEMA_LISTS) {
-    const aList = a[key] ?? [];
-    const bList = b[key] ?? [];
-    for (let i = 0; i < Math.min(aList.length, bList.length); i++) compareSchema(aList[i], bList[i], `${where}.${key}[${i}]`, add, dir, seen);
-    if (bList.length > aList.length) {
-      // An added allOf member is one more constraint every value must meet: breaking
-      // for requests when it requires anything or constrains a value, a feat otherwise.
-      const constrains = key === 'allOf' && dir !== RESPONSE_ONLY
-        && bList.slice(aList.length).some((m) => constrainsValues(deref(specs.new, m)));
-      add(constrains ? 'breaking' : 'feat', `${where}: ${bList.length - aList.length} ${key} member(s) added`);
+    // Members are matched independently of position: unchanged ones first, then the
+    // rest in order. Reordering is no change, and an inserted member reads as added.
+    const aLeft = [...(a[key] ?? [])];
+    const bLeft = [...(b[key] ?? [])];
+    for (let i = aLeft.length - 1; i >= 0; i--) {
+      const j = bLeft.findIndex((m) => same(m, aLeft[i]));
+      if (j >= 0) { aLeft.splice(i, 1); bLeft.splice(j, 1); }
     }
-    if (aList.length > bList.length) add('breaking', `${where}: ${aList.length - bList.length} ${key} member(s) removed`);
+    const paired = Math.min(aLeft.length, bLeft.length);
+    for (let i = 0; i < paired; i++) compareSchema(aLeft[i], bLeft[i], `${where}.${key}[${i}]`, add, dir, seen);
+    const addedMembers = bLeft.slice(paired);
+    if (addedMembers.length) {
+      // An added allOf member is one more constraint every value must meet: breaking
+      // for requests when it rejects something the schema accepted, a feat otherwise.
+      const existing = declared({ ...b, allOf: (b.allOf ?? []).filter((m) => !addedMembers.includes(m)) });
+      const constrains = key === 'allOf' && dir !== RESPONSE_ONLY && addedMembers.some((m) => constrainsBeyond(m, existing));
+      add(constrains ? 'breaking' : 'feat', `${where}: ${addedMembers.length} ${key} member(s) added`);
+    }
+    if (aLeft.length > paired) add('breaking', `${where}: ${aLeft.length - paired} ${key} member(s) removed`);
   }
 
   // Anything not covered above (format, pattern, bounds, nullable, x-*): a fix.
