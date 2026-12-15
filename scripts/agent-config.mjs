@@ -47,6 +47,11 @@ export function validate(config) {
   if ('verify-commands' in config && typeof config['verify-commands'] === 'string' && blank(config['verify-commands'])) {
     errors.push('"verify-commands" is empty');
   }
+  // The artifacts licence the refresh to rewrite the spec; without a refresh they
+  // would only let a verify command change it unnoticed.
+  if (!blank(config['spec-refresh-artifacts']) && blank(config['spec-refresh-commands'])) {
+    errors.push('"spec-refresh-artifacts" needs "spec-refresh-commands": nothing else may change those files');
+  }
   return errors;
 }
 
@@ -73,8 +78,9 @@ export function resolve({ config, inputs = {}, specRefresh = false }) {
     verifyArtifacts = inputs.verifyArtifacts ?? '';
   } else {
     source = '.github/sdk-agent.yml';
-    verifyCommands = joinLines(specRefresh ? cfg['spec-refresh-commands'] : '', cfg['verify-commands']);
-    verifyArtifacts = joinLines(cfg['verify-artifacts'], specRefresh ? cfg['spec-refresh-artifacts'] : '');
+    const refresh = specRefresh && !blank(cfg['spec-refresh-commands']);
+    verifyCommands = joinLines(refresh ? cfg['spec-refresh-commands'] : '', cfg['verify-commands']);
+    verifyArtifacts = joinLines(cfg['verify-artifacts'], refresh ? cfg['spec-refresh-artifacts'] : '');
     if (blank(cfg['verify-commands'])) {
       errors.push('no verify commands: pass the `verify-commands` input or set them in .github/sdk-agent.yml');
     }

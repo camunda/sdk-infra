@@ -27,6 +27,17 @@ test('validate rejects unknown keys, non-strings, unknown languages and empty co
   assert.match(validate({ language: 'kotlin' }).join(), /"language" must be one of/);
   assert.match(validate({ 'verify-commands': '  \n' }).join(), /"verify-commands" is empty/);
   assert.match(validate(['x']).join(), /must be a mapping/);
+  assert.match(
+    validate({ 'verify-commands': 'x', 'spec-refresh-artifacts': 'external-spec/**' }).join(),
+    /"spec-refresh-artifacts" needs "spec-refresh-commands"/,
+  );
+});
+
+test('refresh artifacts are allowed only when refresh commands run', () => {
+  // Even if validation were bypassed: no refresh command, no licence to change the spec.
+  const r = resolve({ config: { language: 'go', 'verify-commands': 'make check', 'spec-refresh-commands': ' \n', 'spec-refresh-artifacts': 'external-spec/**' }, specRefresh: true });
+  assert.equal(r.verifyCommands, 'make check');
+  assert.equal(r.verifyArtifacts, '');
 });
 
 test('without inputs the config supplies everything, and only coverage refreshes the spec', () => {
