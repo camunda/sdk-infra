@@ -579,8 +579,10 @@ jobs:
           # feedback is spliced in as plain data between them.
           {
             cat <<'PROMPT_HEAD'
-          You are working on the branch of the pull request named below, which you opened
-          earlier to add SDK example coverage.
+          You are working on the branch of the pull request named below, an automated
+          pull request that adds SDK example coverage, or that syncs the SDK with the
+          upstream API spec. On a spec-sync pull request, the usual fix is to add
+          examples for the operations the example-coverage check reports as missing.
 
           Read AGENTS.md first and follow it strictly.
 
