@@ -324,6 +324,64 @@ describe('spec-diff classification', () => {
     assert.equal(classify(a, b).kind, 'feat');
   });
 
+  // Third review round on camunda/sdk-infra#163.
+  it('keeps map entries named "description" or "summary"', () => {
+    const a = spec();
+    a.components.schemas.Owner.discriminator = { propertyName: 'name', mapping: { description: '#/components/schemas/Tag' } };
+    a.paths['/widgets/{id}'].get.responses[200].links = { summary: { operationId: 'getWidget', parameters: { view: '$response.body#/id' } } };
+    a.paths['/widgets'].post.requestBody.content['application/json'].encoding = { description: { style: 'form' } };
+    const m = structuredClone(a); m.components.schemas.Owner.discriminator.mapping.description = '#/components/schemas/Owner';
+    const l = structuredClone(a); l.paths['/widgets/{id}'].get.responses[200].links.summary.parameters.view = '$request.path.id';
+    const e = structuredClone(a); e.paths['/widgets'].post.requestBody.content['application/json'].encoding.description.style = 'deepObject';
+    for (const b of [m, l, e]) assert.notEqual(classify(a, b).kind, 'chore');
+    const doc = structuredClone(a); doc.paths['/widgets/{id}'].get.responses[200].links.summary.description = 'Docs.';
+    assert.equal(classify(a, doc).kind, 'chore');
+  });
+
+  it('counts a request reference into a schema as request use of the whole schema', () => {
+    const a = spec();
+    a.components.schemas.Envelope = { type: 'object', properties: { payload: { type: 'object', properties: { id: { type: 'string' } } } } };
+    a.paths['/envelopes'] = { post: { operationId: 'send', requestBody: { content: { 'application/json': { schema: { $ref: '#/components/schemas/Envelope/properties/payload' } } } }, responses: { 200: { description: 'OK' } } } };
+    const b = structuredClone(a); b.components.schemas.Envelope.properties.payload.required = ['id'];
+    assert.equal(classify(a, b).kind, 'breaking');
+  });
+
+  it('resolves path item references', () => {
+    const a = spec();
+    a.paths['/alias'] = { $ref: '#/paths/~1widgets' };
+    const removed = structuredClone(a); delete removed.paths['/alias'];
+    assert.equal(classify(a, removed).kind, 'breaking');
+    const inline = spec();
+    inline.paths['/alias'] = structuredClone(inline.paths['/widgets']);
+    assert.doesNotMatch(classify(inline, a).body, /removed/);
+  });
+
+  it('still compares distinct inline schemas reached on the way to a recursive one', () => {
+    const a = spec();
+    a.components.schemas.Node = { type: 'object', properties: { next: { $ref: '#/components/schemas/Node' } } };
+    a.components.schemas.WidgetRequest.properties.chain = { type: 'object', properties: { next: { type: 'string' } } };
+    const b = structuredClone(a); b.components.schemas.WidgetRequest.properties.chain = { $ref: '#/components/schemas/Node' };
+    assert.equal(classify(a, b).kind, 'breaking');
+  });
+
+  it('calls an allOf member that only restates the type and adds optional fields a feat', () => {
+    const a = spec();
+    a.components.schemas.WidgetRequest = { type: 'object', allOf: [{ properties: { name: { type: 'string' } } }] };
+    const b = structuredClone(a); b.components.schemas.WidgetRequest.allOf.push({ type: 'object', properties: { note: { type: 'string' } } });
+    assert.equal(classify(a, b).kind, 'feat');
+    const conflict = structuredClone(a); conflict.components.schemas.WidgetRequest.allOf.push({ properties: { name: { type: 'integer' } } });
+    assert.equal(classify(a, conflict).kind, 'breaking');
+  });
+
+  it('matches composition members independently of position', () => {
+    const a = spec();
+    a.components.schemas.Owner.properties.id = { anyOf: [{ type: 'string' }, { type: 'integer' }] };
+    const reversed = structuredClone(a); reversed.components.schemas.Owner.properties.id.anyOf.reverse();
+    const prepended = structuredClone(a); prepended.components.schemas.Owner.properties.id.anyOf.unshift({ type: 'boolean' });
+    assert.equal(classify(a, reversed).kind, 'none');
+    assert.equal(classify(a, prepended).kind, 'feat');
+  });
+
   it('lets the most severe finding decide', () => {
     const r = change((s) => {
       s.paths['/gadgets'] = { get: { operationId: 'listGadgets', responses: { 200: { description: 'OK' } } } };
