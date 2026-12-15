@@ -86,6 +86,8 @@ on:
           squash commit and decides the release. A base no rule matches is unrestricted;
           empty disables the check. A breaking change (`!` in the title or a
           breaking-change footer in the body) is never merged unattended either way.
+          Requires merge-method `squash`: with any other method no PR qualifies, and one
+          already queued is withdrawn.
         required: false
         default: ''
         type: string
@@ -232,6 +234,13 @@ jobs:
           # under MERGE_POLICY, or nothing.
           policy_reason() {
             local base=$1 title=$2 body=$3 rule glob types type listed
+            # Only a squash merge lands just the title and description. A merge or rebase
+            # keeps every commit, whose own types and footers this cannot vouch for.
+            if [ -n "${MERGE_POLICY//[[:space:]]/}" ] && [ "$MERGE_METHOD" != "squash" ]; then
+              # shellcheck disable=SC2016  # the backticks are markdown, not substitution
+              printf 'merge-policy needs merge-method `squash`, not `%s`' "$MERGE_METHOD"
+              return
+            fi
             # shellcheck disable=SC2016  # the backticks are markdown, not substitution
             if grep -qE '^BREAKING[ -]CHANGE:' <<< "$body"; then
               printf 'its description carries a breaking-change footer'

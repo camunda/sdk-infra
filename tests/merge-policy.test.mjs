@@ -25,10 +25,10 @@ const fn = hasYq
 
 const POLICY = 'stable/*: chore fix\nmain: chore fix feat\n';
 
-function reason({ base, title, body = '', policy = POLICY }) {
+function reason({ base, title, body = '', policy = POLICY, method = 'squash' }) {
   return execFileSync('bash', ['-c', `${fn}\npolicy_reason "$1" "$2" "$3"`, 'x', base, title, body], {
     encoding: 'utf8',
-    env: { ...process.env, MERGE_POLICY: policy },
+    env: { ...process.env, MERGE_POLICY: policy, MERGE_METHOD: method },
   });
 }
 
@@ -60,6 +60,12 @@ describe('auto-merge merge policy', { skip: !hasYq && 'yq is not installed' }, (
     assert.match(reason({ base: 'main', title: 'feat(gen)!: sync upstream spec' }), /title marks a breaking change/);
     const body = 'Breaking:\n- GET /x: operation removed\n\nBREAKING CHANGE: the upstream spec removes 1 part(s).';
     assert.match(reason({ base: 'main', title: 'feat(gen): sync upstream spec', body, policy: '' }), /breaking-change footer/);
+  });
+
+  it('needs squash merges when a policy is set, since other methods keep every commit', () => {
+    assert.match(reason({ base: 'main', title: 'chore: x', method: 'merge' }), /needs merge-method `squash`, not `merge`/);
+    assert.match(reason({ base: 'main', title: 'chore: x', method: 'rebase' }), /not `rebase`/);
+    assert.equal(reason({ base: 'main', title: 'chore: x', method: 'rebase', policy: '' }), '');
   });
 
   it('does not read prose mentioning breaking changes as a footer', () => {
