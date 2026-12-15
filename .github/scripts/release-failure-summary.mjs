@@ -107,7 +107,8 @@ export function buildPayload({ prefix = "", workflowName, repoName, refName, run
       }
       text += line;
     }
-    blocks.push({ type: "section", text: { type: "mrkdwn", text } });
+    // `verbatim`: log text must not auto-link bare URLs; `parse` does not reach blocks.
+    blocks.push({ type: "section", text: { type: "mrkdwn", text, verbatim: true } });
   }
   const hidden = (failures ?? []).length - shown.length;
   if (hidden > 0) {

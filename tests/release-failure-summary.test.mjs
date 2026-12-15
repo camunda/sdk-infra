@@ -127,6 +127,8 @@ describe("buildPayload", () => {
     const details = p.blocks[1].text.text;
     assert.match(details, /\*Security gate \/ gate\* failed at _Evaluate_/);
     assert.match(details, /• Code scanning alert #29 \(high\): &lt;script&gt; &amp; co/);
+    // Log text must not auto-link bare URLs; `parse: "none"` does not reach blocks.
+    assert.equal(p.blocks[1].text.verbatim, true);
   });
 
   it("bounds the job and step header too", () => {
