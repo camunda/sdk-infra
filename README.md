@@ -48,6 +48,39 @@ jobs:
       spec-ref: stable/8.9
 ```
 
+To keep the committed spec current through a pull request instead (CI and releases then
+build from the committed spec only), call `sdk-spec-sync.yml` from one scheduled workflow
+on `main`. Each base branch needs `spec-refresh-commands`/`spec-refresh-artifacts` in
+`.github/sdk-agent.yml` and `generated-paths`/`regenerate` in `.github/backport.yml`, and
+the repo's squash commits must take the PR title and description:
+
+```yaml
+# .github/workflows/spec-sync.yml
+on:
+  schedule:
+    - cron: '23 * * * *'
+  workflow_dispatch:
+    inputs:
+      branch:
+        required: false
+jobs:
+  spec-sync:
+    permissions:
+      contents: read
+      pull-requests: read
+      id-token: write
+    uses: camunda/sdk-infra/.github/workflows/sdk-spec-sync.yml@v1
+    secrets:
+      VAULT_ADDR: ${{ secrets.VAULT_ADDR }}
+      VAULT_JWT_PATH: ${{ secrets.VAULT_JWT_PATH }}
+      VAULT_JWT_ROLE: ${{ secrets.VAULT_JWT_ROLE }}
+      VAULT_JWT_AUDIENCE: ${{ secrets.VAULT_JWT_AUDIENCE }}
+    with:
+      branches: main
+      daily-branches: stable/10
+      branch: ${{ inputs.branch }}
+```
+
 ### 2. Commitlint (reusable workflow)
 
 ```yaml

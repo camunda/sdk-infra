@@ -1,0 +1,435 @@
+// Tests for scripts/spec-sync.mjs and the refresh step of sdk-spec-sync.yml.
+//
+// verify() is what stands between the refresh job, which runs the repo's generator,
+// and a push with the App token, so it is exercised against real git histories. The
+// refresh step's bash is run as written in the workflow, against a local repo.
+
+import { describe, it, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { allowed, config, verify } from '../scripts/spec-sync.mjs';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+const CFG = {
+  language: 'js',
+  refresh: 'true',
+  regenerate: 'true',
+  generatedPaths: ['src/gen', 'external-spec/bundled'],
+  artifacts: ['external-spec/bundled/**'],
+};
+
+describe('spec-sync config', () => {
+  it('combines sdk-agent.yml and backport.yml', () => {
+    const { config: cfg, errors } = config({
+      agent: { language: 'go', 'spec-refresh-commands': './scripts/bundle-spec.sh\n', 'spec-refresh-artifacts': 'external-spec/bundled/**\n' },
+      backport: { 'generated-paths': ['client'], regenerate: './scripts/generate.sh' },
+    });
+    assert.deepEqual(errors, []);
+    assert.deepEqual(cfg, {
+      language: 'go',
+      refresh: './scripts/bundle-spec.sh\n',
+      regenerate: './scripts/generate.sh',
+      generatedPaths: ['client'],
+      artifacts: ['external-spec/bundled/**'],
+    });
+  });
+
+  it('names every missing setting', () => {
+    const { errors } = config({ agent: { language: 'js' }, backport: null });
+    assert.equal(errors.length, 4);
+    assert.match(errors.join('\n'), /spec-refresh-commands.*\n.*spec-refresh-artifacts.*\n.*generated-paths.*\n.*regenerate/);
+  });
+});
+
+describe('spec-sync allowed paths', () => {
+  it('allows files under generated paths and matching spec artifact globs', () => {
+    const cfg = { ...CFG, generatedPaths: ['src/gen'], artifacts: ['external-spec/bundled/**'] };
+    assert.ok(allowed(cfg, 'src/gen/models.ts'));
+    assert.ok(allowed(cfg, 'external-spec/bundled/rest-api.bundle.json'));
+    assert.ok(!allowed(cfg, 'src/gen-extra/x.ts'));
+    assert.ok(!allowed(cfg, 'external-spec/README.md'));
+    assert.ok(!allowed(cfg, 'examples/x.ts'));
+  });
+});
+
+// A repo with `main` and a sync branch, built with plain git.
+function repo() {
+  const dir = mkdtempSync(path.join(tmpdir(), 'spec-sync-'));
+  const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim();
+  const write = (file, text) => {
+    mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+    writeFileSync(path.join(dir, file), text);
+  };
+  const commit = (msg, files) => {
+    for (const [f, t] of Object.entries(files)) write(f, t);
+    git('add', '-A');
+    git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', msg);
+    return git('rev-parse', 'HEAD');
+  };
+  git('init', '-q', '-b', 'main');
+  commit('init', { 'src/gen/a.ts': '1', 'src/hand.ts': 'h1', 'external-spec/bundled/rest-api.bundle.json': '{}' });
+  return { dir, git, write, commit, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+}
+
+describe('spec-sync verify', () => {
+  it('accepts commits that change only generated paths and spec artifacts', () => {
+    const r = repo();
+    const start = r.git('rev-parse', 'HEAD');
+    r.git('checkout', '-q', '-b', 'sync');
+    const sha = r.commit('gen', { 'src/gen/a.ts': '2', 'external-spec/bundled/rest-api.bundle.json': '{"a":1}' });
+    assert.deepEqual(verify(CFG, { base: 'main', start, sha, cwd: r.dir }), []);
+    r.cleanup();
+  });
+
+  it('rejects a commit that changes a hand-written file', () => {
+    const r = repo();
+    const start = r.git('rev-parse', 'HEAD');
+    r.git('checkout', '-q', '-b', 'sync');
+    const sha = r.commit('gen', { 'src/gen/a.ts': '2', 'src/hand.ts': 'evil' });
+    assert.match(verify(CFG, { base: 'main', start, sha, cwd: r.dir }).join('\n'), /changes src\/hand\.ts/);
+    r.cleanup();
+  });
+
+  it('rejects a head that does not build on the start', () => {
+    const r = repo();
+    const start = r.commit('a', { 'src/gen/a.ts': '2' });
+    r.git('checkout', '-q', '-b', 'other', 'HEAD~1');
+    const sha = r.commit('b', { 'src/gen/a.ts': '3' });
+    assert.match(verify(CFG, { base: 'main', start, sha, cwd: r.dir }).join('\n'), /does not build on/);
+    r.cleanup();
+  });
+
+  describe('merges of the base', () => {
+    // main moves on (hand-written and generated); the sync branch has its own commit.
+    function diverged() {
+      const r = repo();
+      r.git('checkout', '-q', '-b', 'sync');
+      const start = r.commit('sync', { 'src/gen/a.ts': 'sync' });
+      r.git('checkout', '-q', 'main');
+      r.commit('main moves', { 'src/hand.ts': 'h2', 'src/gen/a.ts': 'main' });
+      r.git('checkout', '-q', 'sync');
+      return { r, start };
+    }
+
+    it("accepts a merge that takes the base's version of hand-written files", () => {
+      const { r, start } = diverged();
+      spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'merge', '-q', '--no-edit', 'main'], { cwd: r.dir });
+      r.git('checkout', '-q', '--theirs', '--', 'src/gen/a.ts');
+      r.git('add', '-A');
+      r.git('-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'core.editor=true', 'commit', '-q', '--no-edit');
+      const sha = r.git('rev-parse', 'HEAD');
+      assert.deepEqual(verify(CFG, { base: 'main', start, sha, cwd: r.dir }), []);
+      r.cleanup();
+    });
+
+    it('rejects a merge that puts new content into a hand-written file', () => {
+      const { r, start } = diverged();
+      spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'merge', '-q', '--no-edit', '--no-commit', 'main'], { cwd: r.dir });
+      r.git('checkout', '-q', '--theirs', '--', 'src/gen/a.ts');
+      r.write('src/hand.ts', 'injected');
+      r.git('add', '-A');
+      r.git('-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'core.editor=true', 'commit', '-q', '--no-edit');
+      const sha = r.git('rev-parse', 'HEAD');
+      assert.match(verify(CFG, { base: 'main', start, sha, cwd: r.dir }).join('\n'), /changes src\/hand\.ts to something other than the clean merge/);
+      r.cleanup();
+    });
+
+    it("accepts a clean merge of the branch's and the base's edits to one hand-written file", () => {
+      const r = repo();
+      r.commit('two-line file', { 'src/hand.ts': 'top\nmiddle\nbottom\n' });
+      r.git('checkout', '-q', '-b', 'sync');
+      const start = r.commit('example edits the top', { 'src/hand.ts': 'TOP\nmiddle\nbottom\n' });
+      r.git('checkout', '-q', 'main');
+      r.commit('base edits the bottom', { 'src/hand.ts': 'top\nmiddle\nBOTTOM\n' });
+      r.git('checkout', '-q', 'sync');
+      r.git('-c', 'user.name=t', '-c', 'user.email=t@t', 'merge', '-q', '--no-edit', 'main');
+      const sha = r.git('rev-parse', 'HEAD');
+      assert.equal(r.git('show', 'HEAD:src/hand.ts'), 'TOP\nmiddle\nBOTTOM');
+      assert.deepEqual(verify(CFG, { base: 'main', start, sha, cwd: r.dir }), []);
+      r.cleanup();
+    });
+
+    it('rejects a merge of an old base commit that restores an older hand-written file', () => {
+      const r = repo();
+      const old = r.git('rev-parse', 'HEAD');
+      r.commit('base fixes the file', { 'src/hand.ts': 'fixed' });
+      r.git('checkout', '-q', '-b', 'sync');
+      const start = r.commit('sync', { 'src/gen/a.ts': 'sync' });
+      // A merge with the old base commit as second parent whose tree has the old file.
+      r.write('src/hand.ts', 'h1');
+      r.git('add', '-A');
+      const tree = r.git('write-tree');
+      const sha = execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit-tree', tree, '-p', start, '-p', old, '-m', 'merge'],
+        { cwd: r.dir, encoding: 'utf8' }).trim();
+      assert.match(verify(CFG, { base: 'main', start, sha, cwd: r.dir }).join('\n'), /src\/hand\.ts/);
+      r.cleanup();
+    });
+
+    it('rejects a merge of a commit that is not on the base', () => {
+      const r = repo();
+      r.git('checkout', '-q', '-b', 'sync');
+      const start = r.commit('sync', { 'src/gen/a.ts': 'sync' });
+      r.git('checkout', '-q', '-b', 'rogue', 'main');
+      r.commit('rogue', { 'src/hand.ts': 'rogue' });
+      r.git('checkout', '-q', 'sync');
+      r.git('-c', 'user.name=t', '-c', 'user.email=t@t', 'merge', '-q', '--no-edit', 'rogue');
+      const sha = r.git('rev-parse', 'HEAD');
+      assert.match(verify(CFG, { base: 'main', start, sha, cwd: r.dir }).join('\n'), /not on main/);
+      r.cleanup();
+    });
+  });
+});
+
+// The refresh step's bash, as written in the workflow.
+const hasYq = spawnSync('yq', ['--version']).status === 0;
+const refreshScript = hasYq
+  ? execFileSync('yq', ['-r', '.jobs.refresh.steps[] | select(.name == "Merge the base, refresh the spec and regenerate") | .run',
+      path.join(ROOT, '.github/workflows/sdk-spec-sync.yml')], { encoding: 'utf8' })
+  : '';
+
+describe('sdk-spec-sync.yml refresh step', { skip: !hasYq && 'yq is not installed' }, () => {
+  let r;
+  let tmp;
+  before(() => {
+    tmp = mkdtempSync(path.join(tmpdir(), 'spec-sync-run-'));
+  });
+  after(() => rmSync(tmp, { recursive: true, force: true }));
+
+  // Runs the step on branch `spec-sync/main` built from `start`, with `upstream` as the
+  // spec the refresh command fetches. regenerate copies the spec into src/gen.
+  function run(r, { start, upstream, regenerate = 'cp external-spec/bundled/rest-api.bundle.json src/gen/spec.json' }) {
+    const out = mkdtempSync(path.join(tmp, 'out-'));
+    writeFileSync(path.join(out, 'status.json'), JSON.stringify({ base: 'main', branch: 'spec-sync/main', status: 'failed', reason: 'x' }));
+    writeFileSync(path.join(tmp, 'upstream.json'), upstream);
+    writeFileSync(path.join(tmp, 'config.json'), JSON.stringify({
+      ...CFG,
+      refresh: `cp ${path.join(tmp, 'upstream.json')} external-spec/bundled/rest-api.bundle.json`,
+      regenerate,
+    }));
+    try { symlinkSync(ROOT, path.join(r.dir, '.sdk-infra')); } catch { /* already linked */ }
+    r.git('checkout', '-q', '-B', 'spec-sync/main', start);
+    const res = spawnSync('bash', ['-c', refreshScript], {
+      cwd: r.dir,
+      encoding: 'utf8',
+      env: {
+        ...process.env, BASE: 'main', BRANCH: 'spec-sync/main', START: start, LEASE: '', BASE_SHA: start,
+        OUT: out, RUNNER_TEMP: tmp,
+        GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t',
+      },
+    });
+    return { res, status: JSON.parse(readFileSync(path.join(out, 'status.json'), 'utf8')), out };
+  }
+
+  // The base is `main` itself here; the workflow uses origin/<base>, so alias it.
+  function repoWithOrigin() {
+    const r = repo();
+    r.write('.git/info/exclude', '/.sdk-infra\n');
+    r.git('update-ref', 'refs/remotes/origin/main', 'main');
+    return r;
+  }
+
+  it('reports unchanged when upstream matches the committed spec', () => {
+    const r = repoWithOrigin();
+    const start = r.git('rev-parse', 'HEAD');
+    const { status } = run(r, { start, upstream: '{}', regenerate: 'true' });
+    assert.equal(status.status, 'unchanged');
+    r.cleanup();
+  });
+
+  it('commits the refreshed spec and generated code, and bundles them', () => {
+    const r = repoWithOrigin();
+    const start = r.git('rev-parse', 'HEAD');
+    const { res, status, out } = run(r, { start, upstream: '{"new":true}' });
+    assert.equal(status.status, 'changed', res.stdout + res.stderr);
+    assert.equal(r.git('log', '-1', '--format=%s'), 'chore(gen): sync upstream spec');
+    assert.equal(r.git('show', 'HEAD:src/gen/spec.json'), '{"new":true}');
+    assert.equal(status.start, start);
+    assert.deepEqual(verify(CFG, { base: 'main', start, sha: status.sha, cwd: r.dir }), []);
+    assert.equal(spawnSync('git', ['bundle', 'verify', '-q', path.join(out, 'sync.bundle')], { cwd: r.dir }).status, 0);
+    r.cleanup();
+  });
+
+  it('fails when regeneration changes a file outside the generated paths', () => {
+    const r = repoWithOrigin();
+    const start = r.git('rev-parse', 'HEAD');
+    const { status } = run(r, { start, upstream: '{"new":true}', regenerate: 'echo x > src/hand.ts' });
+    assert.equal(status.status, 'failed');
+    assert.match(status.reason, /outside `generated-paths`.*src\/hand\.ts/);
+    r.cleanup();
+  });
+
+  it('merges a moved base, taking its side of conflicts in generated code', () => {
+    const r = repoWithOrigin();
+    r.git('checkout', '-q', '-b', 'spec-sync/main');
+    const start = r.commit('previous sync', { 'src/gen/a.ts': 'sync' });
+    r.git('checkout', '-q', 'main');
+    r.commit('main moves', { 'src/gen/a.ts': 'main', 'src/hand.ts': 'h2' });
+    r.git('update-ref', 'refs/remotes/origin/main', 'main');
+    const { res, status } = run(r, { start, upstream: '{"new":true}' });
+    assert.equal(status.status, 'changed', res.stdout + res.stderr);
+    assert.equal(r.git('show', 'HEAD:src/hand.ts'), 'h2');
+    assert.deepEqual(verify(CFG, { base: 'origin/main', start, sha: status.sha, cwd: r.dir }), []);
+    r.cleanup();
+  });
+
+  it('stops on a merge conflict in a hand-written file', () => {
+    const r = repoWithOrigin();
+    r.git('checkout', '-q', '-b', 'spec-sync/main');
+    const start = r.commit('a person edits the sync branch', { 'src/hand.ts': 'mine' });
+    r.git('checkout', '-q', 'main');
+    r.commit('main moves', { 'src/hand.ts': 'theirs' });
+    r.git('update-ref', 'refs/remotes/origin/main', 'main');
+    const { status } = run(r, { start, upstream: '{"new":true}' });
+    assert.equal(status.status, 'conflict');
+    assert.match(status.reason, /src\/hand\.ts/);
+    r.cleanup();
+  });
+});
+
+// The publish step's bash, as written in the workflow, with `gh` stubbed and the
+// authenticated GitHub remote redirected to a local bare repository.
+const publishScript = hasYq
+  ? execFileSync('yq', ['-r', '.jobs.publish.steps[] | select(.name == "Push and open or update pull requests") | .run',
+      path.join(ROOT, '.github/workflows/sdk-spec-sync.yml')], { encoding: 'utf8' })
+  : '';
+
+describe('sdk-spec-sync.yml publish step', { skip: !hasYq && 'yq is not installed' }, () => {
+  const SPEC = (paths) => JSON.stringify({ openapi: '3.0.3', info: { title: 'A', version: '1' }, paths, components: { schemas: {} } });
+  const OP = { get: { operationId: 'listWidgets', responses: { 200: { description: 'OK' } } } };
+  let tmp;
+  before(() => {
+    tmp = mkdtempSync(path.join(tmpdir(), 'spec-sync-pub-'));
+    mkdirSync(path.join(tmp, 'bin'));
+    // Logs every call; `pr list` answers with $GH_STUB_PR, `pr create` with a PR URL.
+    writeFileSync(path.join(tmp, 'bin', 'gh'), `#!/usr/bin/env bash
+echo "$*" >> "$GH_STUB_LOG"
+case "$1 $2" in
+  "pr list") printf '%s\\n' "\${GH_STUB_PR:-}" ;;
+  "pr create") echo "https://github.com/o/r/pull/7" ;;
+  "pr view") ;;
+esac
+`, { mode: 0o755 });
+  });
+  after(() => rmSync(tmp, { recursive: true, force: true }));
+
+  // A bare "GitHub" remote with main, plus a work clone and a publish clone.
+  function setup() {
+    const dir = mkdtempSync(path.join(tmp, 'case-'));
+    const run = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+    run(dir, 'init', '-q', '--bare', '-b', 'main', 'remote.git');
+    const remote = path.join(dir, 'remote.git');
+    run(dir, 'clone', '-q', remote, 'work');
+    const work = path.join(dir, 'work');
+    const files = {
+      '.github/sdk-agent.yml': 'language: js\nverify-commands: "true"\nspec-refresh-commands: "true"\nspec-refresh-artifacts: |\n  external-spec/bundled/**\n',
+      '.github/backport.yml': 'generated-paths:\n  - src/gen\n  - external-spec/bundled\nregenerate: "true"\n',
+      'external-spec/bundled/rest-api.bundle.json': SPEC({}),
+      'src/gen/a.ts': '1',
+      'src/hand.ts': 'h1',
+    };
+    for (const [f, t] of Object.entries(files)) {
+      mkdirSync(path.dirname(path.join(work, f)), { recursive: true });
+      writeFileSync(path.join(work, f), t);
+    }
+    run(work, 'add', '-A');
+    run(work, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'init');
+    run(work, 'push', '-q', 'origin', 'HEAD:main');
+    run(dir, 'clone', '-q', remote, 'pub');
+    const pub = path.join(dir, 'pub');
+    symlinkSync(ROOT, path.join(pub, '.sdk-infra'));
+    writeFileSync(path.join(pub, '.git/info/exclude'), '/.sdk-infra\n');
+    return { dir, remote, work, pub, git: (cwd, ...a) => run(cwd, ...a) };
+  }
+
+  // Commits `files` on a branch from `from` in the work clone and writes the refresh
+  // job's result for it, as the publish job downloads it.
+  function result(c, { from, files, lease = '', start = from }) {
+    c.git(c.work, 'checkout', '-q', '-B', 'tmp', from);
+    for (const [f, t] of Object.entries(files)) writeFileSync(path.join(c.work, f), t);
+    c.git(c.work, 'add', '-A');
+    c.git(c.work, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'chore(gen): sync upstream spec');
+    const sha = c.git(c.work, 'rev-parse', 'HEAD');
+    const out = path.join(c.dir, 'results', 'spec-sync-0');
+    mkdirSync(out, { recursive: true });
+    c.git(c.work, 'bundle', 'create', '-q', path.join(out, 'sync.bundle'), 'HEAD', `^${start}`);
+    writeFileSync(path.join(out, 'status.json'), JSON.stringify({ base: 'main', branch: 'spec-sync/main', status: 'changed', reason: '', sha, lease, start }));
+    return sha;
+  }
+
+  function publish(c, { pr = '' } = {}) {
+    const log = path.join(c.dir, 'gh.log');
+    writeFileSync(log, '');
+    const res = spawnSync('bash', ['-c', publishScript], {
+      cwd: c.pub,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        PATH: `${path.join(tmp, 'bin')}:${process.env.PATH}`,
+        GH_STUB_LOG: log, GH_STUB_PR: pr, GH_TOKEN: 'tok', APP_TOKEN: 'tok',
+        GITHUB_REPOSITORY: 'o/r', GITHUB_REPOSITORY_OWNER: 'o', GITHUB_STEP_SUMMARY: path.join(c.dir, 'summary.md'),
+        RUNNER_TEMP: c.dir, BASES: '["main"]', PREFIX: 'spec-sync/', SPEC_PATH: 'external-spec/bundled/rest-api.bundle.json',
+        HOLD_LABEL: 'agent-hold', RUN_URL: 'https://example.invalid/run',
+        GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: `url.${c.remote}.insteadOf`, GIT_CONFIG_VALUE_0: 'https://x-access-token:tok@github.com/o/r.git',
+      },
+    });
+    // --git-dir: some git configs refuse to run inside a bare repository (safe.bareRepository).
+    const remoteHead = spawnSync('git', ['--git-dir', c.remote, 'rev-parse', '-q', '--verify', 'refs/heads/spec-sync/main'], { encoding: 'utf8' }).stdout.trim();
+    return { res, gh: readFileSync(log, 'utf8'), remoteHead, output: res.stdout + res.stderr };
+  }
+
+  it('pushes a new sync branch and opens a PR titled from the spec diff', () => {
+    const c = setup();
+    const main = c.git(c.work, 'rev-parse', 'origin/main');
+    const sha = result(c, { from: main, files: { 'external-spec/bundled/rest-api.bundle.json': SPEC({ '/widgets': OP }) } });
+    const { res, gh, remoteHead, output } = publish(c);
+    assert.equal(res.status, 0, output);
+    assert.equal(remoteHead, sha, output);
+    assert.match(gh, /^pr create .*--title feat\(gen\): sync upstream spec \(\+1 operation\)/m);
+  });
+
+  it('does not push commits that change hand-written files', () => {
+    const c = setup();
+    const main = c.git(c.work, 'rev-parse', 'origin/main');
+    result(c, { from: main, files: { 'external-spec/bundled/rest-api.bundle.json': SPEC({ '/widgets': OP }), 'src/hand.ts': 'evil' } });
+    const { res, gh, remoteHead, output } = publish(c);
+    assert.equal(res.status, 1, output);
+    assert.equal(remoteHead, '');
+    assert.doesNotMatch(gh, /pr create/);
+  });
+
+  it('refuses to restart a branch from the base while its PR is open', () => {
+    const c = setup();
+    const main = c.git(c.work, 'rev-parse', 'origin/main');
+    // The open PR's branch carries an example a person added.
+    const prHead = result(c, { from: main, files: { 'src/gen/a.ts': '2' } });
+    c.git(c.work, 'push', '-q', 'origin', `${prHead}:refs/heads/spec-sync/main`);
+    // A result claiming a fresh start from main, leased on the current branch head.
+    result(c, { from: main, files: { 'external-spec/bundled/rest-api.bundle.json': SPEC({ '/widgets': OP }) }, lease: prHead });
+    const { res, remoteHead, output } = publish(c, { pr: '7' });
+    assert.equal(res.status, 1, output);
+    assert.match(output, /#7 is open, but the refresh did not build on spec-sync\/main/);
+    assert.equal(remoteHead, prHead);
+  });
+
+  it('skips, without failing, when the branch moved during the run', () => {
+    const c = setup();
+    const main = c.git(c.work, 'rev-parse', 'origin/main');
+    const first = result(c, { from: main, files: { 'src/gen/a.ts': '2' } });
+    c.git(c.work, 'push', '-q', 'origin', `${first}:refs/heads/spec-sync/main`);
+    result(c, { from: first, files: { 'src/gen/a.ts': '3' }, lease: first });
+    const moved = result(c, { from: first, files: { 'src/gen/a.ts': '4' } });
+    c.git(c.work, 'push', '-q', 'origin', `${moved}:refs/heads/spec-sync/main`);
+    // Re-write the result for the run that saw `first` (result() overwrote it).
+    const sha = result(c, { from: first, files: { 'src/gen/a.ts': '3' }, lease: first });
+    const { res, remoteHead, output } = publish(c, { pr: '7' });
+    assert.equal(res.status, 0, output);
+    assert.match(output, /moved while it was being refreshed/);
+    assert.equal(remoteHead, moved);
+    assert.notEqual(remoteHead, sha);
+  });
+});

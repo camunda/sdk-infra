@@ -23,11 +23,11 @@
     },
     "spec-refresh-commands": {
       "type": "string",
-      "description": "Commands that refresh the upstream spec bundle. Only example coverage runs them, before verify-commands, because it closes coverage gaps against the live spec; the PR follow-up and release fix agents must not change the spec."
+      "description": "Commands that refresh the upstream spec bundle for this branch's spec ref. Example coverage runs them before verify-commands, because it closes coverage gaps against the live spec, and sdk-spec-sync.yml runs them to open its spec-sync PR; the PR follow-up and release fix agents must not change the spec."
     },
     "spec-refresh-artifacts": {
       "type": "string",
-      "description": "Globs of the files spec-refresh-commands rewrites (the spec bundle). Added to verify-artifacts only when the spec-refresh commands run. Requires spec-refresh-commands."
+      "description": "Globs of the files spec-refresh-commands rewrites (the spec bundle). Added to verify-artifacts only when the spec-refresh commands run, and the only files besides generated-paths in .github/backport.yml that a spec-sync PR may change. Requires spec-refresh-commands."
     }
   }
 }
