@@ -114,11 +114,24 @@ function pluginName(entry) {
 // Returns `config` unchanged, or throws when it would still write to the release
 // branch, so a half-migrated config fails when semantic-release loads it rather
 // than pushing a commit the branch rules reject.
+// True if a plugin reference names `pkg`: the package name, a file inside it, or a
+// resolved path such as require.resolve('@semantic-release/git').
+function refersTo(ref, pkg) {
+  const r = ref.replace(/\\/g, '/');
+  return r === pkg || r.startsWith(`${pkg}/`) || r.endsWith(`/${pkg}`) || r.includes(`/${pkg}/`);
+}
+
 function tagOnly(config) {
+  // A shareable config is merged in after this check runs, so its plugins and
+  // lifecycle overrides could not be inspected here.
+  const ext = config.extends;
+  if (ext !== undefined && ext !== null && !(Array.isArray(ext) && ext.length === 0) && ext !== '') {
+    throw new Error('tag-only release config must not use `extends`: the inherited plugins cannot be checked for branch writes.');
+  }
   const entries = [config.plugins, ...LIFECYCLE_STEPS.map((step) => config[step])]
     .flatMap((v) => (v === undefined || v === null ? [] : Array.isArray(v) ? v : [v]));
   const names = entries.map(pluginName).filter((n) => typeof n === 'string');
-  const offending = [...new Set(names.filter((n) => BRANCH_WRITING_PLUGINS.includes(n)))];
+  const offending = BRANCH_WRITING_PLUGINS.filter((pkg) => names.some((n) => refersTo(n, pkg)));
   if (offending.length) {
     throw new Error(
       `tag-only release config must not use ${offending.join(', ')}: ` +
