@@ -68,15 +68,20 @@ on:
   workflow_call:
     inputs:
       language:
-        description: 'SDK language: js, python, csharp, go, rust, or java.'
-        required: true
+        description: >-
+          SDK language: js, python, csharp, go, rust, or java. Defaults to
+          `language` in the repo's .github/sdk-agent.yml.
+        required: false
+        default: ''
         type: string
       verify-commands:
         description: >-
           Newline-separated commands that define "verified" for this repo. The
           verify step runs exactly these and the agent prompt is handed exactly
           these, so the gate and the agent's understanding of it cannot drift.
-        required: true
+          Defaults to `verify-commands` in the repo's .github/sdk-agent.yml.
+        required: false
+        default: ''
         type: string
       verify-artifacts:
         description: >-
@@ -440,8 +445,6 @@ jobs:
       has-commits: ${{ steps.agent.outputs.has-commits }}
       head-sha: ${{ steps.bundle.outputs.head-sha }}
     env:
-      VERIFY_COMMANDS: ${{ inputs.verify-commands }}
-      VERIFY_ARTIFACTS: ${{ inputs.verify-artifacts }}
       EXTRA_INSTRUCTIONS: ${{ inputs.extra-instructions }}
       BRANCH: ${{ needs.triage.outputs.branch }}
     steps:
@@ -472,10 +475,35 @@ jobs:
           echo '/.sdk-infra/' >> .git/info/exclude
           echo "SDK_INFRA=${GITHUB_WORKSPACE}/.sdk-infra" >> "$GITHUB_ENV"
 
+      # Read before the agent runs, and from the PR's base branch, never from the working
+      # tree: the commands are executed, and they are the gate the agent's work is
+      # checked against, so the agent must not be able to change them.
+      - name: Resolve the agent settings
+        id: settings
+        env:
+          INPUT_LANGUAGE: ${{ inputs.language }}
+          INPUT_VERIFY_COMMANDS: ${{ inputs.verify-commands }}
+          INPUT_VERIFY_ARTIFACTS: ${{ inputs.verify-artifacts }}
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ needs.triage.outputs.pr }}
+        run: |
+          set -euo pipefail
+          base="$(gh pr view "$PR" --repo "$GITHUB_REPOSITORY" --json baseRefName --jq .baseRefName)"
+          ref="origin/${base}"
+          # A missing ref must fail here, not read as "no config file".
+          git rev-parse --verify --quiet "${ref}^{commit}" > /dev/null \
+            || { echo "::error::Cannot read .github/sdk-agent.yml: ${ref} is not a commit here."; exit 1; }
+          cfg="${RUNNER_TEMP}/sdk-agent.json"
+          : > "$cfg"
+          if git cat-file -e "${ref}:.github/sdk-agent.yml" 2>/dev/null; then
+            git show "${ref}:.github/sdk-agent.yml" | yq -o=json '.' > "$cfg"
+          fi
+          node "${SDK_INFRA}/scripts/agent-config.mjs" resolve --config "$cfg"
+
       - name: Set up the toolchain
         uses: ./.sdk-infra/actions/setup-sdk-toolchain
         with:
-          language: ${{ inputs.language }}
+          language: ${{ steps.settings.outputs.language }}
 
       - name: Install Copilot CLI
         env:

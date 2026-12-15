@@ -1,0 +1,30 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "SDK agent settings",
+  "description": "Per-repo settings for camunda/sdk-infra's agent workflows (sdk-agent-example-coverage.yml, sdk-agent-pr-followup.yml, sdk-release-failure-analysis.yml). Lives at .github/sdk-agent.yml. Each workflow reads it from a ref the agent cannot have changed: example coverage from the default branch, the PR follow-up from the PR's base branch, the release failure analysis from the failed commit. A workflow input of the same name wins over the file; `verify-commands` and `verify-artifacts` are taken as a unit, from the inputs when `verify-commands` is passed.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "language": {
+      "description": "SDK language, passed to actions/setup-sdk-toolchain. php and d have no toolchain setup there, so the release failure analysis is analysis-only for them and the other agent workflows do not support them.",
+      "enum": ["js", "python", "csharp", "go", "rust", "java", "php", "d"]
+    },
+    "verify-commands": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Newline-separated shell commands, run with bash from the repo root, that define \"verified\": an agent's commits are published only when they all pass. The agent prompt is handed exactly these. They must not refresh the upstream spec; put that in spec-refresh-commands."
+    },
+    "verify-artifacts": {
+      "type": "string",
+      "description": "Newline-separated globs of tracked files the verify commands may regenerate (lockfiles, recorded fixtures). Changes to them after verification are committed; a change anywhere else fails the run."
+    },
+    "spec-refresh-commands": {
+      "type": "string",
+      "description": "Commands that refresh the upstream spec bundle. Only example coverage runs them, before verify-commands, because it closes coverage gaps against the live spec; the PR follow-up and release fix agents must not change the spec."
+    },
+    "spec-refresh-artifacts": {
+      "type": "string",
+      "description": "Globs of the files spec-refresh-commands rewrites (the spec bundle). Added to verify-artifacts only when the spec-refresh commands run."
+    }
+  }
+}
