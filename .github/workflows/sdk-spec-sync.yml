@@ -29,7 +29,8 @@
 # commits the follow-up agent or a person added survive. `refresh` runs the repo's
 # generator with read-only access and no secrets; `publish` holds the App token, runs
 # nothing from the repo, and pushes only a fast-forward whose new commits change generated
-# or spec paths (a merge may otherwise only take the base branch's version of a file).
+# or spec paths (a merge must otherwise equal git's clean merge of its two parents). When
+# nothing changed, it still repairs an open PR's title and hold label.
 #
 # Schedules fire only on the default branch, so one caller on `main` syncs every branch.
 #
@@ -241,6 +242,7 @@ jobs:
           {
             echo "LEASE=${lease}"
             echo "START=${start}"
+            echo "OPEN_PR=${open}"
             echo "BASE_SHA=$(git rev-parse "origin/${BASE}")"
           } >> "$GITHUB_ENV"
 
@@ -268,19 +270,9 @@ jobs:
             *) echo "toolchain=" >> "$GITHUB_OUTPUT" ;;
           esac
 
-      - name: Set up the toolchain
-        if: steps.config.outputs.toolchain != ''
-        uses: ./.sdk-infra/actions/setup-sdk-toolchain
-        with:
-          language: ${{ steps.config.outputs.toolchain }}
-          # A cache saved here would be restored by trusted workflows.
-          cache: 'false'
-
-      - name: Repo-specific codegen setup
-        if: hashFiles('.github/actions/codegen-setup/action.yml') != ''
-        uses: ./.github/actions/codegen-setup
-
-      - name: Merge the base, refresh the spec and regenerate
+      # Before the toolchain and codegen setup, so they install what the merged
+      # generator needs rather than what the sync branch had.
+      - name: Merge the moved base
         run: |
           set -uo pipefail
           status() { jq --arg s "$1" --arg r "$2" '.status = $s | .reason = $r' "${OUT}/status.json" > "${OUT}/s.tmp" && mv "${OUT}/s.tmp" "${OUT}/status.json"; }
@@ -311,13 +303,39 @@ jobs:
             fi
           fi
 
+      - name: Set up the toolchain
+        if: steps.config.outputs.toolchain != ''
+        uses: ./.sdk-infra/actions/setup-sdk-toolchain
+        with:
+          language: ${{ steps.config.outputs.toolchain }}
+          # A cache saved here would be restored by trusted workflows.
+          cache: 'false'
+
+      - name: Repo-specific codegen setup
+        if: hashFiles('.github/actions/codegen-setup/action.yml') != ''
+        uses: ./.github/actions/codegen-setup
+
+      - name: Refresh the spec and regenerate
+        run: |
+          set -uo pipefail
+          status() { jq --arg s "$1" --arg r "$2" '.status = $s | .reason = $r' "${OUT}/status.json" > "${OUT}/s.tmp" && mv "${OUT}/s.tmp" "${OUT}/status.json"; }
+          cfg="${RUNNER_TEMP}/config.json"
+          # Files a spec sync may not change, from a NUL-separated list on stdin.
+          outside() {
+            local list="${RUNNER_TEMP}/changed.txt"
+            cat > "$list"
+            node .sdk-infra/scripts/spec-sync.mjs outside --config "$cfg" --changed "$list"
+          }
+
           echo "Refreshing the spec"
-          if ! bash -c "$(jq -r .refresh "$cfg")"; then
+          # -e and pipefail in the child shell: a failed line in a multi-line command
+          # must fail the step, not be hidden by a later line that succeeds.
+          if ! bash -euo pipefail -c "$(jq -r .refresh "$cfg")"; then
             status failed "the spec-refresh commands failed on \`${BASE}\`"
             exit 1
           fi
           echo "Regenerating"
-          if ! bash -c "$(jq -r .regenerate "$cfg")"; then
+          if ! bash -euo pipefail -c "$(jq -r .regenerate "$cfg")"; then
             status failed "the regenerate command failed on \`${BASE}\` with the refreshed spec"
             exit 1
           fi
@@ -338,6 +356,7 @@ jobs:
 
           if [ "$(git rev-parse HEAD)" = "$START" ]; then
             status unchanged "the spec and generated code already match upstream"
+            jq --arg open "$OPEN_PR" '.open = $open' "${OUT}/status.json" > "${OUT}/s.tmp" && mv "${OUT}/s.tmp" "${OUT}/status.json"
             exit 0
           fi
           git bundle create "${OUT}/sync.bundle" HEAD "^${START}"
@@ -398,7 +417,10 @@ jobs:
         id: any
         run: |
           set -euo pipefail
-          changed="$(cat "${RUNNER_TEMP}"/results/*/status.json 2>/dev/null | jq -s '[.[] | select(.status == "changed")] | length')"
+          # An unchanged branch with an open PR still needs the token: its title or hold
+          # label may not match its spec yet, if an earlier publish failed part way.
+          changed="$(cat "${RUNNER_TEMP}"/results/*/status.json 2>/dev/null \
+            | jq -s '[.[] | select(.status == "changed" or (.status == "unchanged" and (.open // "") != ""))] | length')"
           echo "changed=${changed:-0}" >> "$GITHUB_OUTPUT"
 
       - name: Import secrets
@@ -451,13 +473,68 @@ jobs:
               --backport "${RUNNER_TEMP}/backport.json" > "${RUNNER_TEMP}/config.json"
           }
 
+          # Titles PR $4 (opened from $2 when empty) from the spec diff between $1 and
+          # commit $3, and sets the hold label on a breaking change. Classified here, from
+          # the branch, rather than taken from the refresh job. Edits only what differs,
+          # so a reconcile run on an unchanged branch is a no-op. Sets DESCRIBED_PR,
+          # DESCRIBED_KIND and DESCRIBED_TITLE.
+          describe_pr() {
+            local base=$1 branch=$2 sha=$3 pr=$4 kind title summary_body body current
+            git show "origin/${base}:${SPEC_PATH}" > "${RUNNER_TEMP}/old.json" || return 1
+            git show "${sha}:${SPEC_PATH}" > "${RUNNER_TEMP}/new.json" || return 1
+            node .sdk-infra/scripts/spec-diff.mjs --old "${RUNNER_TEMP}/old.json" --new "${RUNNER_TEMP}/new.json" \
+              > "${RUNNER_TEMP}/class.json" || return 1
+            kind=$(jq -r .kind "${RUNNER_TEMP}/class.json") || return 1
+            case "$kind" in none|chore|fix|feat|breaking) ;; *) echo "::error::${base}: could not classify the spec change."; return 1 ;; esac
+            title=$(jq -r '.title // "chore(gen): sync upstream spec"' "${RUNNER_TEMP}/class.json")
+            # The body is the squash commit's body, so it is plain text and carries the
+            # breaking-change footer when there is one.
+            summary_body="$(jq -r '.body // ""' "${RUNNER_TEMP}/class.json")"
+            body="$(printf '%s\n\n%s\n' "$summary_body" "Synced from upstream by the Spec sync workflow (${RUN_URL}).")"
+
+            if [ -z "$pr" ]; then
+              url="$(gh pr create --repo "$GITHUB_REPOSITORY" --base "$base" --head "$branch" --title "$title" --body "$body")" || return 1
+              pr="${url##*/}"
+            else
+              gh pr view "$pr" --repo "$GITHUB_REPOSITORY" --json title,body > "${RUNNER_TEMP}/current.json" || return 1
+              current="$(jq -r .body "${RUNNER_TEMP}/current.json")"
+              if [ "$(jq -r .title "${RUNNER_TEMP}/current.json")" != "$title" ] \
+                  || { [ -n "$summary_body" ] && [ "${current#"$summary_body"}" = "$current" ]; }; then
+                gh pr edit "$pr" --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body" || return 1
+              fi
+            fi
+            if [ "$kind" = "breaking" ]; then
+              gh label create "$HOLD_LABEL" --repo "$GITHUB_REPOSITORY" --color B60205 \
+                --description "Never auto-merged" 2>/dev/null || true
+              gh pr edit "$pr" --repo "$GITHUB_REPOSITORY" --add-label "$HOLD_LABEL" || return 1
+            fi
+            DESCRIBED_PR=$pr DESCRIBED_KIND=$kind DESCRIBED_TITLE=$title
+          }
+
+          # An unchanged branch whose PR is open: bring the title and hold label in line
+          # with what the branch holds, in case an earlier publish failed part way.
+          reconcile_one() {
+            local base=$1 branch=$2 pr head
+            pr="$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$branch" --base "$base" --state open \
+              --json number,headRepositoryOwner \
+              --jq "[.[] | select(.headRepositoryOwner.login == \"${GITHUB_REPOSITORY_OWNER}\")] | .[0].number // empty")" || return 1
+            [ -n "$pr" ] || { summary "| \`${base}\` | unchanged |"; return 0; }
+            git fetch -q "$REMOTE" "+refs/heads/${base}:refs/remotes/origin/${base}" \
+              "+refs/heads/${branch}:refs/remotes/origin/${branch}" || return 1
+            head="$(git rev-parse "refs/remotes/origin/${branch}")"
+            describe_pr "$base" "$branch" "$head" "$pr" || return 1
+            summary "| \`${base}\` | unchanged; #${pr}: ${DESCRIBED_TITLE} |"
+          }
+
           publish_one() {
             local base=$1 dir=$2 status reason branch sha lease start pr
             status=$(jq -r .status "${dir}/status.json")
             reason=$(jq -r .reason "${dir}/status.json")
             branch="${PREFIX}${base}"
             case "$status" in
-              unchanged) summary "| \`${base}\` | unchanged |"; return 0 ;;
+              unchanged)
+                if [ -n "$(jq -r '.open // ""' "${dir}/status.json")" ]; then reconcile_one "$base" "$branch"; return; fi
+                summary "| \`${base}\` | unchanged |"; return 0 ;;
               changed) ;;
               *) echo "::error::${base}: ${reason}."; summary "| \`${base}\` | ${status}: ${reason} |"; return 1 ;;
             esac
@@ -497,39 +574,16 @@ jobs:
 
             git push -q --force-with-lease="refs/heads/${branch}:${lease}" "$REMOTE" "${sha}:refs/heads/${branch}" || return 1
 
-            # Classified here, from the pushed commit, rather than taken from the refresh job.
-            git show "origin/${base}:${SPEC_PATH}" > "${RUNNER_TEMP}/old.json" || return 1
-            git show "${sha}:${SPEC_PATH}" > "${RUNNER_TEMP}/new.json" || return 1
-            node .sdk-infra/scripts/spec-diff.mjs --old "${RUNNER_TEMP}/old.json" --new "${RUNNER_TEMP}/new.json" \
-              > "${RUNNER_TEMP}/class.json" || return 1
-            kind=$(jq -r .kind "${RUNNER_TEMP}/class.json") || return 1
-            case "$kind" in none|chore|fix|feat|breaking) ;; *) echo "::error::${base}: could not classify the spec change."; return 1 ;; esac
-            title=$(jq -r '.title // "chore(gen): sync upstream spec"' "${RUNNER_TEMP}/class.json")
-            # The body is the squash commit's body, so it is plain text and carries the
-            # breaking-change footer when there is one.
-            body="$(printf '%s\n\n%s\n' \
-              "$(jq -r '.body // ""' "${RUNNER_TEMP}/class.json")" \
-              "Synced from upstream by the Spec sync workflow (${RUN_URL}).")"
-
-            if [ -z "$pr" ]; then
-              url="$(gh pr create --repo "$GITHUB_REPOSITORY" --base "$base" --head "$branch" --title "$title" --body "$body")" || return 1
-              pr="${url##*/}"
-            else
-              gh pr edit "$pr" --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body" || return 1
-            fi
-            if [ "$kind" = "breaking" ]; then
-              gh label create "$HOLD_LABEL" --repo "$GITHUB_REPOSITORY" --color B60205 \
-                --description "Never auto-merged" 2>/dev/null || true
-              gh pr edit "$pr" --repo "$GITHUB_REPOSITORY" --add-label "$HOLD_LABEL" || return 1
-            fi
+            describe_pr "$base" "$branch" "$sha" "$pr" || return 1
+            pr="$DESCRIBED_PR"
             # New upstream changes are new work for the follow-up agent: reset its budget.
             if git log --format=%s "${start}..${sha}" | grep -qx 'chore(gen): sync upstream spec'; then
               gh pr view "$pr" --repo "$GITHUB_REPOSITORY" --json labels \
                 --jq '.labels[].name | select(test("^agent-attempt-[0-9]+$"))' \
                 | while read -r l; do gh pr edit "$pr" --repo "$GITHUB_REPOSITORY" --remove-label "$l" || true; done
             fi
-            echo "${base}: pushed ${sha} to ${branch}; #${pr} is ${kind}."
-            summary "| \`${base}\` | #${pr}: ${title} |"
+            echo "${base}: pushed ${sha} to ${branch}; #${pr} is ${DESCRIBED_KIND}."
+            summary "| \`${base}\` | #${pr}: ${DESCRIBED_TITLE} |"
           }
 
           while read -r base; do
