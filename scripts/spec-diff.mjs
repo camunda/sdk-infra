@@ -50,14 +50,23 @@ export function canonical(value) {
   return JSON.stringify(value);
 }
 
-/** `value` without documentation keys, at any depth. Property names are kept even when one is "description". */
+// Keys whose values are data, not spec structure: kept verbatim, so a "description"
+// key inside a default value or an extension payload is never taken for documentation.
+const LITERAL_KEYS = new Set(['default', 'enum', 'const']);
+const isLiteral = (k) => LITERAL_KEYS.has(k) || k.startsWith('x-');
+
+/**
+ * `value` without documentation keys, at any depth. Property names are kept even when
+ * one is "description", and literal values (defaults, enums, consts, x-* payloads)
+ * are kept whole.
+ */
 export function stripDocs(value, inProperties = false) {
   if (Array.isArray(value)) return value.map((v) => stripDocs(v));
   if (!isObj(value)) return value;
   const out = {};
   for (const [k, v] of Object.entries(value)) {
     if (!inProperties && DOC_KEYS.has(k)) continue;
-    out[k] = stripDocs(v, !inProperties && k === 'properties');
+    out[k] = !inProperties && isLiteral(k) ? v : stripDocs(v, !inProperties && k === 'properties');
   }
   return out;
 }
@@ -66,11 +75,35 @@ const same = (a, b) => canonical(stripDocs(a)) === canonical(stripDocs(b));
 
 const SCHEMA_REF = '#/components/schemas/';
 
+/** The value a local `#/...` JSON pointer names in `spec`, or undefined. */
+export function resolvePointer(spec, ref) {
+  if (typeof ref !== 'string' || !ref.startsWith('#/')) return undefined;
+  let node = spec;
+  for (const raw of ref.slice(2).split('/')) {
+    const key = decodeURIComponent(raw).replace(/~1/g, '/').replace(/~0/g, '~');
+    if (!isObj(node) && !Array.isArray(node)) return undefined;
+    node = node[key];
+  }
+  return node;
+}
+
+/** `node`, or what its $ref points to, followed until it is not a reference. */
+function deref(spec, node) {
+  const seen = new Set();
+  while (isObj(node) && typeof node.$ref === 'string' && !seen.has(node.$ref)) {
+    seen.add(node.$ref);
+    const target = resolvePointer(spec, node.$ref);
+    if (target === undefined) break;
+    node = target;
+  }
+  return node;
+}
+
 function refsIn(value, out = new Set()) {
   if (Array.isArray(value)) value.forEach((v) => refsIn(v, out));
   else if (isObj(value)) {
     for (const [k, v] of Object.entries(value)) {
-      if (k === '$ref' && typeof v === 'string' && v.startsWith(SCHEMA_REF)) out.add(v.slice(SCHEMA_REF.length));
+      if (k === '$ref' && typeof v === 'string') out.add(v);
       else refsIn(v, out);
     }
   }
@@ -78,21 +111,22 @@ function refsIn(value, out = new Set()) {
 }
 
 /**
- * Which component schemas each side of the API reaches, through $ref at any depth:
- * `request` from parameters and request bodies, `response` from responses.
+ * Which component schemas each side of the API reaches, through local $refs at any
+ * depth, including reusable parameters, request bodies and responses: `request` from
+ * parameters and request bodies, `response` from responses.
  */
 export function schemaUsage(spec) {
-  const schemas = spec.components?.schemas ?? {};
   const close = (roots) => {
     const seen = new Set();
     const todo = [...roots];
     while (todo.length) {
-      const name = todo.pop();
-      if (seen.has(name)) continue;
-      seen.add(name);
-      if (schemas[name]) todo.push(...refsIn(schemas[name]));
+      const ref = todo.pop();
+      if (seen.has(ref)) continue;
+      seen.add(ref);
+      const target = resolvePointer(spec, ref);
+      if (target !== undefined) todo.push(...refsIn(target));
     }
-    return seen;
+    return new Set([...seen].filter((r) => r.startsWith(SCHEMA_REF)).map((r) => r.slice(SCHEMA_REF.length)));
   };
   const request = new Set();
   const response = new Set();
@@ -102,6 +136,9 @@ export function schemaUsage(spec) {
   }
   return { request: close(request), response: close(response) };
 }
+
+// The two specs being compared, for resolving references while comparing.
+let specs = { old: {}, new: {} };
 
 // "Required" only binds callers in what they send. A schema reached only from
 // responses gains required properties harmlessly; anything else is judged strictly.
@@ -127,13 +164,29 @@ function parameters({ op, item }) {
   return params;
 }
 
+const CONSTRAINT_KEYS = ['type', 'enum', 'const', 'format', 'pattern', 'minimum', 'maximum',
+  'exclusiveMinimum', 'exclusiveMaximum', 'minLength', 'maxLength', 'minItems', 'maxItems',
+  'uniqueItems', 'minProperties', 'maxProperties', 'not', 'oneOf', 'anyOf', 'allOf'];
+
+/** True if a schema rejects some values: it requires properties or constrains a value. */
+function constrainsValues(schema, seen = new Set()) {
+  if (!isObj(schema) || seen.has(schema)) return false;
+  seen.add(schema);
+  if ((schema.required ?? []).length) return true;
+  if (CONSTRAINT_KEYS.some((k) => k in schema && k !== 'allOf')) return true;
+  if (schema.additionalProperties === false) return true;
+  return (schema.allOf ?? []).some((m) => constrainsValues(deref(specs.new, m), seen));
+}
+
 function compareSchema(a, b, where, add, dir) {
   if (same(a, b)) return;
   if (!isObj(a) || !isObj(b)) return add('fix', `${where}: changed`);
 
   if (a.$ref !== b.$ref) return add(a.$ref && b.$ref ? 'breaking' : 'fix', `${where}: now ${b.$ref ? `refers to ${b.$ref}` : 'an inline schema'}`);
-  if (a.type !== undefined && b.type !== undefined && JSON.stringify(a.type) !== JSON.stringify(b.type)) {
-    add('breaking', `${where}: type ${JSON.stringify(a.type)} -> ${JSON.stringify(b.type)}`);
+  if (JSON.stringify(a.type) !== JSON.stringify(b.type)) {
+    // Gaining a type only narrows what a response returns; anything else can break callers.
+    const narrowsResponse = a.type === undefined && dir === RESPONSE_ONLY;
+    add(narrowsResponse ? 'fix' : 'breaking', `${where}: type ${JSON.stringify(a.type) ?? 'unset'} -> ${JSON.stringify(b.type) ?? 'unset'}`);
   }
 
   const aProps = a.properties ?? {};
@@ -150,8 +203,12 @@ function compareSchema(a, b, where, add, dir) {
       add(required && dir !== RESPONSE_ONLY ? 'breaking' : 'feat', `${where}: ${required ? 'required' : 'optional'} property \`${name}\` added`);
     }
   }
+  // Properties added above already carry their own finding. Any other newly required
+  // name counts, including one declared through allOf or a referenced schema.
   for (const name of bReq) {
-    if (!aReq.has(name) && name in aProps) add(dir === RESPONSE_ONLY ? 'fix' : 'breaking', `${where}: property \`${name}\` is now required`);
+    if (!aReq.has(name) && !(name in bProps && !(name in aProps))) {
+      add(dir === RESPONSE_ONLY ? 'fix' : 'breaking', `${where}: property \`${name}\` is now required`);
+    }
   }
   for (const name of aReq) {
     if (!bReq.has(name) && name in bProps) add('fix', `${where}: property \`${name}\` is no longer required`);
@@ -173,7 +230,13 @@ function compareSchema(a, b, where, add, dir) {
     const aList = a[key] ?? [];
     const bList = b[key] ?? [];
     for (let i = 0; i < Math.min(aList.length, bList.length); i++) compareSchema(aList[i], bList[i], `${where}.${key}[${i}]`, add, dir);
-    if (bList.length > aList.length) add('feat', `${where}: ${bList.length - aList.length} ${key} member(s) added`);
+    if (bList.length > aList.length) {
+      // An added allOf member is one more constraint every value must meet: breaking
+      // for requests when it requires anything or constrains a value, a feat otherwise.
+      const constrains = key === 'allOf' && dir !== RESPONSE_ONLY
+        && bList.slice(aList.length).some((m) => constrainsValues(deref(specs.new, m)));
+      add(constrains ? 'breaking' : 'feat', `${where}: ${bList.length - aList.length} ${key} member(s) added`);
+    }
     if (aList.length > bList.length) add('breaking', `${where}: ${aList.length - bList.length} ${key} member(s) removed`);
   }
 
@@ -197,19 +260,23 @@ function compareOperation(key, a, b, add) {
   for (const [name, p] of aParams) {
     if (!bParams.has(name)) add('breaking', `${key}: parameter ${name} removed`);
     else {
-      const q = bParams.get(name);
-      if (q.required && !p.required) add('breaking', `${key}: parameter ${name} is now required`);
-      compareSchema(p.schema ?? {}, q.schema ?? {}, `${key} parameter ${name}`, add, 'request');
-      const rest = ({ schema, required, ...r }) => r;
-      if (!same(rest(p), rest(q))) add('fix', `${key}: parameter ${name} changed`);
+      const p1 = deref(specs.old, p);
+      const q = deref(specs.new, bParams.get(name));
+      if (q.required && !p1.required) add('breaking', `${key}: parameter ${name} is now required`);
+      compareSchema(p1.schema ?? {}, q.schema ?? {}, `${key} parameter ${name}`, add, 'request');
+      // A parameter may carry its schema in `content` instead.
+      compareContent(p1.content, q.content, `${key} parameter ${name}`, add, 'request');
+      const rest = ({ schema, content, required, ...r }) => r;
+      if (!same(rest(p1), rest(q))) add('fix', `${key}: parameter ${name} changed`);
     }
   }
-  for (const [name, q] of bParams) {
+  for (const [name, q0] of bParams) {
+    const q = deref(specs.new, q0);
     if (!aParams.has(name)) add(q.required ? 'breaking' : 'feat', `${key}: ${q.required ? 'required' : 'optional'} parameter ${name} added`);
   }
 
-  const aBody = a.op.requestBody;
-  const bBody = b.op.requestBody;
+  const aBody = deref(specs.old, a.op.requestBody);
+  const bBody = deref(specs.new, b.op.requestBody);
   if (aBody && !bBody) add('breaking', `${key}: request body removed`);
   else if (!aBody && bBody) add(bBody.required ? 'breaking' : 'feat', `${key}: request body added`);
   else if (aBody && bBody) {
@@ -225,9 +292,11 @@ function compareOperation(key, a, b, add) {
   for (const code of Object.keys(aRes)) {
     if (!(code in bRes)) add('breaking', `${key}: response ${code} removed`);
     else {
+      const ra = deref(specs.old, aRes[code]);
+      const rb = deref(specs.new, bRes[code]);
       const rest = ({ content, ...r } = {}) => r;
-      if (!same(rest(aRes[code]), rest(bRes[code]))) add('fix', `${key}: response ${code} changed`);
-      compareContent(aRes[code]?.content, bRes[code]?.content, `${key} response ${code}`, add, RESPONSE_ONLY);
+      if (!same(rest(ra), rest(rb))) add('fix', `${key}: response ${code} changed`);
+      compareContent(ra?.content, rb?.content, `${key} response ${code}`, add, RESPONSE_ONLY);
     }
   }
   for (const code of Object.keys(bRes)) if (!(code in aRes)) add('feat', `${key}: response ${code} added`);
@@ -238,6 +307,7 @@ function compareOperation(key, a, b, add) {
 
 /** Findings ({ kind, text }) for every difference between two bundled specs. */
 export function diffSpecs(oldSpec, newSpec) {
+  specs = { old: oldSpec, new: newSpec };
   const findings = [];
   const add = (kind, text) => findings.push({ kind, text });
 
