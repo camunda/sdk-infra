@@ -156,9 +156,13 @@ function operations(spec) {
 }
 
 // Path-level parameters apply to every operation under the path; an operation's own win.
-function parameters({ op, item }) {
+// Reusable parameters are resolved first, so they are keyed by `in` and `name` like inline
+// ones: a renamed reusable parameter reads as removed, and switching an unchanged
+// parameter between inline and $ref does not.
+function parameters({ op, item }, spec) {
   const params = new Map();
-  for (const p of [...(item.parameters ?? []), ...(op.parameters ?? [])]) {
+  for (const raw of [...(item.parameters ?? []), ...(op.parameters ?? [])]) {
+    const p = deref(spec, raw);
     if (isObj(p)) params.set(p.$ref ? `$ref ${p.$ref}` : `${p.in} ${p.name}`, p);
   }
   return params;
@@ -178,11 +182,21 @@ function constrainsValues(schema, seen = new Set()) {
   return (schema.allOf ?? []).some((m) => constrainsValues(deref(specs.new, m), seen));
 }
 
-function compareSchema(a, b, where, add, dir) {
+function compareSchema(a, b, where, add, dir, seen = new Set()) {
   if (same(a, b)) return;
   if (!isObj(a) || !isObj(b)) return add('fix', `${where}: changed`);
 
-  if (a.$ref !== b.$ref) return add(a.$ref && b.$ref ? 'breaking' : 'fix', `${where}: now ${b.$ref ? `refers to ${b.$ref}` : 'an inline schema'}`);
+  // A different reference, or a switch between inline and $ref: compare what each side
+  // resolves to. The pair of references guards against recursive schemas.
+  if (a.$ref !== b.$ref) {
+    const pair = `${a.$ref ?? '(inline)'} -> ${b.$ref ?? '(inline)'}`;
+    add('fix', `${where}: now ${b.$ref ? `refers to ${b.$ref}` : 'an inline schema'}`);
+    if (seen.has(pair)) return;
+    const ra = deref(specs.old, a);
+    const rb = deref(specs.new, b);
+    if (isObj(ra) && isObj(rb) && !(ra.$ref || rb.$ref)) compareSchema(ra, rb, where, add, dir, new Set([...seen, pair]));
+    return;
+  }
   if (JSON.stringify(a.type) !== JSON.stringify(b.type)) {
     // Gaining a type only narrows what a response returns; anything else can break callers.
     const narrowsResponse = a.type === undefined && dir === RESPONSE_ONLY;
@@ -195,7 +209,7 @@ function compareSchema(a, b, where, add, dir) {
   const bReq = new Set(b.required ?? []);
   for (const name of Object.keys(aProps)) {
     if (!(name in bProps)) add('breaking', `${where}: property \`${name}\` removed`);
-    else compareSchema(aProps[name], bProps[name], `${where}.${name}`, add, dir);
+    else compareSchema(aProps[name], bProps[name], `${where}.${name}`, add, dir, seen);
   }
   for (const name of Object.keys(bProps)) {
     if (!(name in aProps)) {
@@ -215,8 +229,8 @@ function compareSchema(a, b, where, add, dir) {
   }
 
   if (Array.isArray(a.enum) || Array.isArray(b.enum)) {
-    const aEnum = (a.enum ?? []).map((v) => JSON.stringify(v));
-    const bEnum = (b.enum ?? []).map((v) => JSON.stringify(v));
+    const aEnum = (a.enum ?? []).map(canonical);
+    const bEnum = (b.enum ?? []).map(canonical);
     const removed = aEnum.filter((v) => !bEnum.includes(v));
     const added = bEnum.filter((v) => !aEnum.includes(v));
     if (removed.length) add('breaking', `${where}: enum values removed: ${removed.join(', ')}`);
@@ -224,12 +238,21 @@ function compareSchema(a, b, where, add, dir) {
   }
 
   for (const key of ['items', 'additionalProperties', 'not']) {
-    if (isObj(a[key]) && isObj(b[key])) compareSchema(a[key], b[key], `${where}.${key}`, add, dir);
+    if (isObj(a[key]) && isObj(b[key])) compareSchema(a[key], b[key], `${where}.${key}`, add, dir, seen);
+  }
+  // Map values: `true` or absent allows anything, `false` nothing, a schema what it says.
+  const ap = (v) => (v === undefined || v === true ? 'any' : v === false ? 'none' : isObj(v) ? 'schema' : 'other');
+  const [apA, apB] = [ap(a.additionalProperties), ap(b.additionalProperties)];
+  if (apA !== apB) {
+    const narrows = (apA === 'any' && apB !== 'any') || (apA === 'schema' && apB === 'none');
+    // Narrowing what may be sent breaks requests; widening what comes back breaks responses.
+    const breaking = narrows ? dir !== RESPONSE_ONLY : dir === RESPONSE_ONLY;
+    add(breaking ? 'breaking' : 'fix', `${where}: additionalProperties ${apA} -> ${apB}`);
   }
   for (const key of SCHEMA_LISTS) {
     const aList = a[key] ?? [];
     const bList = b[key] ?? [];
-    for (let i = 0; i < Math.min(aList.length, bList.length); i++) compareSchema(aList[i], bList[i], `${where}.${key}[${i}]`, add, dir);
+    for (let i = 0; i < Math.min(aList.length, bList.length); i++) compareSchema(aList[i], bList[i], `${where}.${key}[${i}]`, add, dir, seen);
     if (bList.length > aList.length) {
       // An added allOf member is one more constraint every value must meet: breaking
       // for requests when it requires anything or constrains a value, a feat otherwise.
@@ -255,13 +278,13 @@ function compareContent(a = {}, b = {}, where, add, dir) {
 }
 
 function compareOperation(key, a, b, add) {
-  const aParams = parameters(a);
-  const bParams = parameters(b);
+  const aParams = parameters(a, specs.old);
+  const bParams = parameters(b, specs.new);
   for (const [name, p] of aParams) {
     if (!bParams.has(name)) add('breaking', `${key}: parameter ${name} removed`);
     else {
-      const p1 = deref(specs.old, p);
-      const q = deref(specs.new, bParams.get(name));
+      const p1 = p;
+      const q = bParams.get(name);
       if (q.required && !p1.required) add('breaking', `${key}: parameter ${name} is now required`);
       compareSchema(p1.schema ?? {}, q.schema ?? {}, `${key} parameter ${name}`, add, 'request');
       // A parameter may carry its schema in `content` instead.
@@ -270,8 +293,7 @@ function compareOperation(key, a, b, add) {
       if (!same(rest(p1), rest(q))) add('fix', `${key}: parameter ${name} changed`);
     }
   }
-  for (const [name, q0] of bParams) {
-    const q = deref(specs.new, q0);
+  for (const [name, q] of bParams) {
     if (!aParams.has(name)) add(q.required ? 'breaking' : 'feat', `${key}: ${q.required ? 'required' : 'optional'} parameter ${name} added`);
   }
 
@@ -294,7 +316,21 @@ function compareOperation(key, a, b, add) {
     else {
       const ra = deref(specs.old, aRes[code]);
       const rb = deref(specs.new, bRes[code]);
-      const rest = ({ content, ...r } = {}) => r;
+      const aHeaders = ra?.headers ?? {};
+      const bHeaders = rb?.headers ?? {};
+      for (const h of Object.keys(aHeaders)) {
+        if (!(h in bHeaders)) add('breaking', `${key}: response ${code} header ${h} removed`);
+        else {
+          const ha = deref(specs.old, aHeaders[h]);
+          const hb = deref(specs.new, bHeaders[h]);
+          compareSchema(ha?.schema ?? {}, hb?.schema ?? {}, `${key} response ${code} header ${h}`, add, RESPONSE_ONLY);
+          compareContent(ha?.content, hb?.content, `${key} response ${code} header ${h}`, add, RESPONSE_ONLY);
+          const hrest = ({ schema, content, ...r } = {}) => r;
+          if (!same(hrest(ha), hrest(hb))) add('fix', `${key}: response ${code} header ${h} changed`);
+        }
+      }
+      for (const h of Object.keys(bHeaders)) if (!(h in aHeaders)) add('feat', `${key}: response ${code} header ${h} added`);
+      const rest = ({ content, headers, ...r } = {}) => r;
       if (!same(rest(ra), rest(rb))) add('fix', `${key}: response ${code} changed`);
       compareContent(ra?.content, rb?.content, `${key} response ${code}`, add, RESPONSE_ONLY);
     }
@@ -324,10 +360,7 @@ export function diffSpecs(oldSpec, newSpec) {
   // A schema counts as response-only when neither version of the spec sends it.
   const oldUse = schemaUsage(oldSpec);
   const newUse = schemaUsage(newSpec);
-  const dirOf = (name) =>
-    (oldUse.response.has(name) || newUse.response.has(name)) && !oldUse.request.has(name) && !newUse.request.has(name)
-      ? RESPONSE_ONLY
-      : 'request';
+  const dirOf = (name) => (!oldUse.request.has(name) && !newUse.request.has(name) ? RESPONSE_ONLY : 'request');
 
   const oldSchemas = oldSpec.components?.schemas ?? {};
   const newSchemas = newSpec.components?.schemas ?? {};

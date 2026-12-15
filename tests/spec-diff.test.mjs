@@ -250,6 +250,80 @@ describe('spec-diff classification', () => {
     assert.equal(classify(a, ext).kind, 'fix');
   });
 
+  // Second review round on camunda/sdk-infra#163.
+  it('resolves reusable parameters before matching them', () => {
+    const a = spec();
+    a.components.parameters = { View: { name: 'view', in: 'query', schema: { type: 'string', enum: ['full', 'brief'] } } };
+    const inlined = structuredClone(a);
+    a.paths['/widgets/{id}'].get.parameters[1] = { $ref: '#/components/parameters/View' };
+    assert.doesNotMatch(classify(a, inlined).body, /removed|added/);
+    const renamed = structuredClone(a);
+    renamed.components.parameters.View.name = 'mode';
+    assert.equal(classify(a, renamed).kind, 'breaking');
+  });
+
+  it('compares what a switch between an inline schema and a $ref resolves to', () => {
+    const a = spec();
+    a.components.schemas.Count = { type: 'integer' };
+    a.components.schemas.Label = { type: 'string' };
+    const toInt = structuredClone(a); toInt.components.schemas.Owner.properties.name = { $ref: '#/components/schemas/Count' };
+    const toSame = structuredClone(a); toSame.components.schemas.Owner.properties.name = { $ref: '#/components/schemas/Label' };
+    const req = structuredClone(a); req.components.schemas.WidgetRequest.properties.name = { $ref: '#/components/schemas/Count' };
+    assert.equal(classify(a, req).kind, 'breaking');
+    assert.equal(classify(a, toInt).kind, 'breaking');
+    assert.equal(classify(a, toSame).kind, 'fix');
+  });
+
+  it('terminates on recursive schemas reached through changed references', () => {
+    const a = spec();
+    a.components.schemas.Node = { type: 'object', properties: { next: { $ref: '#/components/schemas/Node' } } };
+    a.components.schemas.Owner.properties.node = { $ref: '#/components/schemas/Node' };
+    const b = structuredClone(a);
+    b.components.schemas.Node2 = structuredClone(a.components.schemas.Node);
+    b.components.schemas.Node2.properties.next = { $ref: '#/components/schemas/Node2' };
+    b.components.schemas.Owner.properties.node = { $ref: '#/components/schemas/Node2' };
+    assert.equal(classify(a, b).kind, 'feat');
+  });
+
+  it('ignores key order inside object-valued enum members', () => {
+    const a = spec();
+    a.components.schemas.Owner.properties.shape = { enum: [{ a: 1, b: 2 }] };
+    const b = structuredClone(a);
+    b.components.schemas.Owner.properties.shape = { enum: [{ b: 2, a: 1 }], default: { b: 2, a: 1 } };
+    assert.equal(classify(a, b).kind, 'fix');
+  });
+
+  it('calls typing the values of a request map breaking, and of a response map a fix', () => {
+    const a = spec();
+    a.components.schemas.WidgetRequest.properties.labels = { type: 'object', additionalProperties: true };
+    a.components.schemas.Owner.properties.labels = { type: 'object', additionalProperties: true };
+    const req = structuredClone(a); req.components.schemas.WidgetRequest.properties.labels.additionalProperties = { type: 'string' };
+    const res = structuredClone(a); res.components.schemas.Owner.properties.labels.additionalProperties = { type: 'string' };
+    assert.equal(classify(a, req).kind, 'breaking');
+    assert.equal(classify(a, res).kind, 'fix');
+  });
+
+  it('compares response headers, including reusable ones', () => {
+    const a = spec();
+    a.components.headers = { Count: { schema: { type: 'string' } } };
+    a.paths['/widgets/{id}'].get.responses[200].headers = { 'X-Count': { $ref: '#/components/headers/Count' }, 'X-Id': { schema: { type: 'string' } } };
+    const typed = structuredClone(a); typed.components.headers.Count.schema.type = 'integer';
+    const inline = structuredClone(a); inline.paths['/widgets/{id}'].get.responses[200].headers['X-Id'].schema.type = 'integer';
+    const removed = structuredClone(a); delete removed.paths['/widgets/{id}'].get.responses[200].headers['X-Id'];
+    assert.equal(classify(a, typed).kind, 'breaking');
+    assert.equal(classify(a, inline).kind, 'breaking');
+    assert.equal(classify(a, removed).kind, 'breaking');
+  });
+
+  it('treats a schema no request reaches as response-only, even when nothing references it', () => {
+    const a = spec();
+    a.components.schemas.Unused = { type: 'object', properties: { x: { type: 'string' } } };
+    const b = structuredClone(a);
+    b.components.schemas.Unused.properties.y = { type: 'string' };
+    b.components.schemas.Unused.required = ['y'];
+    assert.equal(classify(a, b).kind, 'feat');
+  });
+
   it('lets the most severe finding decide', () => {
     const r = change((s) => {
       s.paths['/gadgets'] = { get: { operationId: 'listGadgets', responses: { 200: { description: 'OK' } } } };
