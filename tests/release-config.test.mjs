@@ -340,6 +340,97 @@ describe("base plugins", () => {
   });
 });
 
+describe("tag-only release helpers", () => {
+  const names = (plugins) => plugins.map((p) => (Array.isArray(p) ? p[0] : p));
+
+  it("plugins() without options matches the default plugins", () => {
+    const config = loadConfig({ GITHUB_REF_NAME: "main" });
+    assert.deepEqual(config._helpers.plugins(), config.plugins);
+  });
+
+  it("plugins({ changelog: false }) leaves out only the changelog plugin", () => {
+    const config = loadConfig({ GITHUB_REF_NAME: "main" });
+    assert.deepEqual(names(config._helpers.plugins({ changelog: false })), [
+      "@semantic-release/commit-analyzer",
+      "@semantic-release/release-notes-generator",
+    ]);
+  });
+
+  it("plugins() returns a fresh array each call", () => {
+    const config = loadConfig({ GITHUB_REF_NAME: "main" });
+    const a = config._helpers.plugins();
+    a.push("x");
+    assert.ok(!config._helpers.plugins().includes("x"));
+    assert.ok(!config.plugins.includes("x"));
+  });
+
+  it("tagOnly() returns a config without branch-writing plugins unchanged", () => {
+    const config = loadConfig({ GITHUB_REF_NAME: "main" });
+    const sdk = {
+      ...config,
+      plugins: [
+        ...config._helpers.plugins({ changelog: false }),
+        ["@semantic-release/npm", { npmPublish: true }],
+        "@semantic-release/github",
+      ],
+    };
+    assert.equal(config._helpers.tagOnly(sdk), sdk);
+  });
+
+  for (const plugin of ["@semantic-release/git", "@semantic-release/changelog"]) {
+    for (const form of ["string", "tuple"]) {
+      it(`tagOnly() rejects ${plugin} (${form} form)`, () => {
+        const config = loadConfig({ GITHUB_REF_NAME: "main" });
+        const entry = form === "string" ? plugin : [plugin, {}];
+        const sdk = { ...config, plugins: [...config._helpers.plugins({ changelog: false }), entry] };
+        assert.throws(() => config._helpers.tagOnly(sdk), new RegExp(plugin.replace("/", "\\/")));
+      });
+    }
+  }
+
+  it("tagOnly() rejects a { path } plugin entry", () => {
+    const config = loadConfig({ GITHUB_REF_NAME: "main" });
+    const sdk = { ...config, plugins: [...config._helpers.plugins({ changelog: false }), { path: "@semantic-release/git", assets: [] }] };
+    assert.throws(() => config._helpers.tagOnly(sdk), /@semantic-release\/git/);
+  });
+
+  it("tagOnly() rejects branch-writing plugins in a top-level lifecycle override", () => {
+    const config = loadConfig({ GITHUB_REF_NAME: "main" });
+    const plugins = config._helpers.plugins({ changelog: false });
+    assert.throws(() => config._helpers.tagOnly({ ...config, plugins, prepare: ["@semantic-release/git"] }), /@semantic-release\/git/);
+    assert.throws(() => config._helpers.tagOnly({ ...config, plugins, prepare: { path: "@semantic-release/changelog" } }), /changelog/);
+  });
+
+  it("tagOnly() rejects resolved paths to branch-writing plugins", () => {
+    const config = loadConfig({ GITHUB_REF_NAME: "main" });
+    const plugins = config._helpers.plugins({ changelog: false });
+    for (const entry of [
+      "/repo/node_modules/@semantic-release/git/index.js",
+      ["C:\\repo\\node_modules\\@semantic-release\\git\\index.js", {}],
+      { path: "/repo/node_modules/@semantic-release/changelog" },
+    ]) {
+      assert.throws(() => config._helpers.tagOnly({ ...config, plugins: [...plugins, entry] }), /@semantic-release/);
+    }
+    // A plugin whose name merely starts the same way is not a branch writer.
+    const ok = { ...config, plugins: [...plugins, "@semantic-release/github", "/x/node_modules/@semantic-release/git-hub-like"] };
+    assert.equal(config._helpers.tagOnly(ok), ok);
+  });
+
+  it("tagOnly() rejects extends, whose plugins it cannot inspect", () => {
+    const config = loadConfig({ GITHUB_REF_NAME: "main" });
+    const plugins = config._helpers.plugins({ changelog: false });
+    assert.throws(() => config._helpers.tagOnly({ ...config, plugins, extends: "some-shared-config" }), /extends/);
+    assert.throws(() => config._helpers.tagOnly({ ...config, plugins, extends: ["a"] }), /extends/);
+    const empty = { ...config, plugins, extends: [] };
+    assert.equal(config._helpers.tagOnly(empty), empty);
+  });
+
+  it("tagOnly() rejects the default plugins, which include the changelog", () => {
+    const config = loadConfig({ GITHUB_REF_NAME: "main" });
+    assert.throws(() => config._helpers.tagOnly(config), /@semantic-release\/changelog/);
+  });
+});
+
 // ---------------------------------------------------------------------------
 // _helpers export
 // ---------------------------------------------------------------------------
@@ -359,6 +450,8 @@ describe("_helpers export", () => {
     assert.equal(typeof h.envCurrentStableMajor, "function");
     assert.equal(typeof h.maintenanceBranchConfig, "function");
     assert.equal(typeof h.dedupeBranches, "function");
+    assert.equal(typeof h.plugins, "function");
+    assert.equal(typeof h.tagOnly, "function");
 
     // Computed values
     assert.equal(h.branch, "main");
