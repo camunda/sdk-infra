@@ -1,0 +1,339 @@
+#!/usr/bin/env node
+// Classify the change between two bundled OpenAPI specs, so a spec-sync pull
+// request can be titled with the conventional commit that releases it
+// (camunda/sdk-infra#157). It reads specs, not generated code, so one set of
+// rules serves every SDK; each SDK's API-compat gate stays the backstop on
+// stable/* branches.
+//
+//   node spec-diff.mjs --old old.json --new new.json
+//     Prints { kind, title, body, findings } as JSON. kind is one of
+//     none | chore | fix | feat | breaking.
+//
+// Rules, most severe wins:
+//   breaking  an operation, parameter, property, schema, enum value, response
+//             code or media type is removed; a type changes; a request
+//             parameter or property becomes required, or a required one is added
+//   feat      an operation, schema, optional parameter or property, enum value,
+//             response code or media type is added; a required property is
+//             added to a schema only responses use
+//   fix       any other change outside documentation, including x-* extensions,
+//             which generators read
+//   chore     only documentation changed (description, summary, examples)
+//   none      the specs are identical (ignoring key order)
+//
+// "Required" binds callers only in what they send, so the rules ask which side
+// uses a schema, following $ref through both versions of the spec. A schema no
+// request reaches counts as response-only; any other is judged strictly.
+//
+// When unsure the rules err towards a release: a fix where a chore would do
+// costs a patch version, a chore where a fix was due skips a release.
+//
+// Self-contained (no imports beyond node:): workflows run it from a checkout of
+// sdk-infra.
+
+import { readFileSync, realpathSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+
+const DOC_KEYS = new Set(['description', 'summary', 'example', 'examples', 'externalDocs']);
+const METHODS = ['get', 'put', 'post', 'delete', 'patch', 'head', 'options', 'trace'];
+const SEVERITY = ['none', 'chore', 'fix', 'feat', 'breaking'];
+const SCHEMA_LISTS = ['allOf', 'oneOf', 'anyOf'];
+const MAX_LINE = 100;
+const MAX_LISTED = 30;
+
+const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+
+/** JSON with object keys sorted, so key order never reads as a change. */
+export function canonical(value) {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
+  if (isObj(value)) return `{${Object.keys(value).sort().map((k) => `${JSON.stringify(k)}:${canonical(value[k])}`).join(',')}}`;
+  return JSON.stringify(value);
+}
+
+/** `value` without documentation keys, at any depth. Property names are kept even when one is "description". */
+export function stripDocs(value, inProperties = false) {
+  if (Array.isArray(value)) return value.map((v) => stripDocs(v));
+  if (!isObj(value)) return value;
+  const out = {};
+  for (const [k, v] of Object.entries(value)) {
+    if (!inProperties && DOC_KEYS.has(k)) continue;
+    out[k] = stripDocs(v, !inProperties && k === 'properties');
+  }
+  return out;
+}
+
+const same = (a, b) => canonical(stripDocs(a)) === canonical(stripDocs(b));
+
+const SCHEMA_REF = '#/components/schemas/';
+
+function refsIn(value, out = new Set()) {
+  if (Array.isArray(value)) value.forEach((v) => refsIn(v, out));
+  else if (isObj(value)) {
+    for (const [k, v] of Object.entries(value)) {
+      if (k === '$ref' && typeof v === 'string' && v.startsWith(SCHEMA_REF)) out.add(v.slice(SCHEMA_REF.length));
+      else refsIn(v, out);
+    }
+  }
+  return out;
+}
+
+/**
+ * Which component schemas each side of the API reaches, through $ref at any depth:
+ * `request` from parameters and request bodies, `response` from responses.
+ */
+export function schemaUsage(spec) {
+  const schemas = spec.components?.schemas ?? {};
+  const close = (roots) => {
+    const seen = new Set();
+    const todo = [...roots];
+    while (todo.length) {
+      const name = todo.pop();
+      if (seen.has(name)) continue;
+      seen.add(name);
+      if (schemas[name]) todo.push(...refsIn(schemas[name]));
+    }
+    return seen;
+  };
+  const request = new Set();
+  const response = new Set();
+  for (const { op, item } of operations(spec).values()) {
+    refsIn([item.parameters, op.parameters, op.requestBody], request);
+    refsIn(op.responses, response);
+  }
+  return { request: close(request), response: close(response) };
+}
+
+// "Required" only binds callers in what they send. A schema reached only from
+// responses gains required properties harmlessly; anything else is judged strictly.
+const RESPONSE_ONLY = 'response';
+
+function operations(spec) {
+  const ops = new Map();
+  for (const [path, item] of Object.entries(spec.paths ?? {})) {
+    if (!isObj(item)) continue;
+    for (const method of METHODS) {
+      if (isObj(item[method])) ops.set(`${method.toUpperCase()} ${path}`, { op: item[method], item });
+    }
+  }
+  return ops;
+}
+
+// Path-level parameters apply to every operation under the path; an operation's own win.
+function parameters({ op, item }) {
+  const params = new Map();
+  for (const p of [...(item.parameters ?? []), ...(op.parameters ?? [])]) {
+    if (isObj(p)) params.set(p.$ref ? `$ref ${p.$ref}` : `${p.in} ${p.name}`, p);
+  }
+  return params;
+}
+
+function compareSchema(a, b, where, add, dir) {
+  if (same(a, b)) return;
+  if (!isObj(a) || !isObj(b)) return add('fix', `${where}: changed`);
+
+  if (a.$ref !== b.$ref) return add(a.$ref && b.$ref ? 'breaking' : 'fix', `${where}: now ${b.$ref ? `refers to ${b.$ref}` : 'an inline schema'}`);
+  if (a.type !== undefined && b.type !== undefined && JSON.stringify(a.type) !== JSON.stringify(b.type)) {
+    add('breaking', `${where}: type ${JSON.stringify(a.type)} -> ${JSON.stringify(b.type)}`);
+  }
+
+  const aProps = a.properties ?? {};
+  const bProps = b.properties ?? {};
+  const aReq = new Set(a.required ?? []);
+  const bReq = new Set(b.required ?? []);
+  for (const name of Object.keys(aProps)) {
+    if (!(name in bProps)) add('breaking', `${where}: property \`${name}\` removed`);
+    else compareSchema(aProps[name], bProps[name], `${where}.${name}`, add, dir);
+  }
+  for (const name of Object.keys(bProps)) {
+    if (!(name in aProps)) {
+      const required = bReq.has(name);
+      add(required && dir !== RESPONSE_ONLY ? 'breaking' : 'feat', `${where}: ${required ? 'required' : 'optional'} property \`${name}\` added`);
+    }
+  }
+  for (const name of bReq) {
+    if (!aReq.has(name) && name in aProps) add(dir === RESPONSE_ONLY ? 'fix' : 'breaking', `${where}: property \`${name}\` is now required`);
+  }
+  for (const name of aReq) {
+    if (!bReq.has(name) && name in bProps) add('fix', `${where}: property \`${name}\` is no longer required`);
+  }
+
+  if (Array.isArray(a.enum) || Array.isArray(b.enum)) {
+    const aEnum = (a.enum ?? []).map((v) => JSON.stringify(v));
+    const bEnum = (b.enum ?? []).map((v) => JSON.stringify(v));
+    const removed = aEnum.filter((v) => !bEnum.includes(v));
+    const added = bEnum.filter((v) => !aEnum.includes(v));
+    if (removed.length) add('breaking', `${where}: enum values removed: ${removed.join(', ')}`);
+    if (added.length) add('feat', `${where}: enum values added: ${added.join(', ')}`);
+  }
+
+  for (const key of ['items', 'additionalProperties', 'not']) {
+    if (isObj(a[key]) && isObj(b[key])) compareSchema(a[key], b[key], `${where}.${key}`, add, dir);
+  }
+  for (const key of SCHEMA_LISTS) {
+    const aList = a[key] ?? [];
+    const bList = b[key] ?? [];
+    for (let i = 0; i < Math.min(aList.length, bList.length); i++) compareSchema(aList[i], bList[i], `${where}.${key}[${i}]`, add, dir);
+    if (bList.length > aList.length) add('feat', `${where}: ${bList.length - aList.length} ${key} member(s) added`);
+    if (aList.length > bList.length) add('breaking', `${where}: ${aList.length - bList.length} ${key} member(s) removed`);
+  }
+
+  // Anything not covered above (format, pattern, bounds, nullable, x-*): a fix.
+  const covered = new Set(['$ref', 'type', 'properties', 'required', 'enum', 'items', 'additionalProperties', 'not', ...SCHEMA_LISTS]);
+  const rest = (s) => Object.fromEntries(Object.entries(s).filter(([k]) => !covered.has(k)));
+  if (!same(rest(a), rest(b))) add('fix', `${where}: changed`);
+}
+
+function compareContent(a = {}, b = {}, where, add, dir) {
+  for (const type of Object.keys(a)) {
+    if (!(type in b)) add('breaking', `${where}: media type ${type} removed`);
+    else compareSchema(a[type]?.schema ?? {}, b[type]?.schema ?? {}, `${where} ${type}`, add, dir);
+  }
+  for (const type of Object.keys(b)) if (!(type in a)) add('feat', `${where}: media type ${type} added`);
+}
+
+function compareOperation(key, a, b, add) {
+  const aParams = parameters(a);
+  const bParams = parameters(b);
+  for (const [name, p] of aParams) {
+    if (!bParams.has(name)) add('breaking', `${key}: parameter ${name} removed`);
+    else {
+      const q = bParams.get(name);
+      if (q.required && !p.required) add('breaking', `${key}: parameter ${name} is now required`);
+      compareSchema(p.schema ?? {}, q.schema ?? {}, `${key} parameter ${name}`, add, 'request');
+      const rest = ({ schema, required, ...r }) => r;
+      if (!same(rest(p), rest(q))) add('fix', `${key}: parameter ${name} changed`);
+    }
+  }
+  for (const [name, q] of bParams) {
+    if (!aParams.has(name)) add(q.required ? 'breaking' : 'feat', `${key}: ${q.required ? 'required' : 'optional'} parameter ${name} added`);
+  }
+
+  const aBody = a.op.requestBody;
+  const bBody = b.op.requestBody;
+  if (aBody && !bBody) add('breaking', `${key}: request body removed`);
+  else if (!aBody && bBody) add(bBody.required ? 'breaking' : 'feat', `${key}: request body added`);
+  else if (aBody && bBody) {
+    if (bBody.required && !aBody.required) add('breaking', `${key}: request body is now required`);
+    if (aBody.required && !bBody.required) add('fix', `${key}: request body is now optional`);
+    const rest = ({ content, required, ...r }) => r;
+    if (!same(rest(aBody), rest(bBody))) add('fix', `${key}: request body changed`);
+    compareContent(aBody.content, bBody.content, `${key} request`, add, 'request');
+  }
+
+  const aRes = a.op.responses ?? {};
+  const bRes = b.op.responses ?? {};
+  for (const code of Object.keys(aRes)) {
+    if (!(code in bRes)) add('breaking', `${key}: response ${code} removed`);
+    else {
+      const rest = ({ content, ...r } = {}) => r;
+      if (!same(rest(aRes[code]), rest(bRes[code]))) add('fix', `${key}: response ${code} changed`);
+      compareContent(aRes[code]?.content, bRes[code]?.content, `${key} response ${code}`, add, RESPONSE_ONLY);
+    }
+  }
+  for (const code of Object.keys(bRes)) if (!(code in aRes)) add('feat', `${key}: response ${code} added`);
+
+  const rest = ({ parameters: _p, requestBody: _r, responses: _s, ...r }) => r;
+  if (!same(rest(a.op), rest(b.op))) add('fix', `${key}: changed`);
+}
+
+/** Findings ({ kind, text }) for every difference between two bundled specs. */
+export function diffSpecs(oldSpec, newSpec) {
+  const findings = [];
+  const add = (kind, text) => findings.push({ kind, text });
+
+  const oldOps = operations(oldSpec);
+  const newOps = operations(newSpec);
+  for (const [key, a] of oldOps) {
+    if (!newOps.has(key)) add('breaking', `${key}: operation removed`);
+    else compareOperation(key, a, newOps.get(key), add);
+  }
+  for (const [key, b] of newOps) {
+    if (!oldOps.has(key)) add('feat', `${key}: operation added${b.op.operationId ? ` (${b.op.operationId})` : ''}`);
+  }
+
+  // A schema counts as response-only when neither version of the spec sends it.
+  const oldUse = schemaUsage(oldSpec);
+  const newUse = schemaUsage(newSpec);
+  const dirOf = (name) =>
+    (oldUse.response.has(name) || newUse.response.has(name)) && !oldUse.request.has(name) && !newUse.request.has(name)
+      ? RESPONSE_ONLY
+      : 'request';
+
+  const oldSchemas = oldSpec.components?.schemas ?? {};
+  const newSchemas = newSpec.components?.schemas ?? {};
+  for (const name of Object.keys(oldSchemas)) {
+    if (!(name in newSchemas)) add('breaking', `schema ${name} removed`);
+    else compareSchema(oldSchemas[name], newSchemas[name], name, add, dirOf(name));
+  }
+  for (const name of Object.keys(newSchemas)) if (!(name in oldSchemas)) add('feat', `schema ${name} added`);
+
+  // Everything else (servers, security, other components): a fix when it changed.
+  // Top-level `info` and `tags` only describe the API, so they count as documentation.
+  const rest = (s) => {
+    const { paths, components, info, tags, ...r } = s;
+    const { schemas, ...otherComponents } = components ?? {};
+    return { ...r, components: otherComponents };
+  };
+  if (!same(rest(oldSpec), rest(newSpec))) add('fix', 'spec metadata, security or other components changed');
+
+  // Path items differing outside their operations (path-level parameters are compared per operation).
+  const api = ({ info, tags, ...r }) => r;
+  if (findings.length === 0 && !same(api(oldSpec), api(newSpec))) add('fix', 'other change');
+  return findings;
+}
+
+const clip = (s) => (s.length > MAX_LINE ? `${s.slice(0, MAX_LINE - 1)}…` : s);
+
+/** The classification and the commit message (title and body) a spec-sync PR should carry. */
+export function classify(oldSpec, newSpec) {
+  const findings = diffSpecs(oldSpec, newSpec);
+  let kind = findings.reduce((k, f) => (SEVERITY.indexOf(f.kind) > SEVERITY.indexOf(k) ? f.kind : k), 'none');
+  if (kind === 'none' && canonical(oldSpec) !== canonical(newSpec)) kind = 'chore';
+
+  const added = findings.filter((f) => f.kind === 'feat' && f.text.includes(': operation added')).length;
+  const title = {
+    none: null,
+    chore: 'chore(gen): sync upstream spec',
+    fix: 'fix(gen): sync upstream spec',
+    feat: `feat(gen): sync upstream spec${added ? ` (+${added} operation${added === 1 ? '' : 's'})` : ''}`,
+    breaking: 'feat(gen): sync upstream spec',
+  }[kind];
+
+  const lines = [];
+  for (const level of ['breaking', 'feat', 'fix']) {
+    const group = findings.filter((f) => f.kind === level);
+    if (!group.length) continue;
+    lines.push({ breaking: 'Breaking:', feat: 'Added:', fix: 'Changed:' }[level]);
+    for (const f of group.slice(0, MAX_LISTED)) lines.push(clip(`- ${f.text}`));
+    if (group.length > MAX_LISTED) lines.push(`- … and ${group.length - MAX_LISTED} more`);
+    lines.push('');
+  }
+  if (kind === 'chore') lines.push('Documentation changes only.', '');
+  if (kind === 'breaking') {
+    const count = findings.filter((f) => f.kind === 'breaking').length;
+    lines.push(clip(`BREAKING CHANGE: the upstream spec removes or narrows ${count} part(s) of the API, listed above.`));
+  }
+  const body = lines.join('\n').trim();
+  return { kind, title, body, findings };
+}
+
+function main(argv) {
+  const opt = (name) => {
+    const i = argv.indexOf(name);
+    return i < 0 ? undefined : argv[i + 1];
+  };
+  const oldPath = opt('--old');
+  const newPath = opt('--new');
+  if (!oldPath || !newPath) {
+    console.error('usage: spec-diff.mjs --old old.json --new new.json');
+    return 2;
+  }
+  const read = (p) => JSON.parse(readFileSync(p, 'utf8'));
+  console.log(JSON.stringify(classify(read(oldPath), read(newPath)), null, 2));
+  return 0;
+}
+
+// Compared as real paths: run through a symlinked checkout, argv[1] keeps the link.
+if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
+  process.exitCode = main(process.argv.slice(2));
+}
