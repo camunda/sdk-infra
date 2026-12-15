@@ -97,12 +97,28 @@ function basePlugins({ changelog = true } = {}) {
 // Plugins that write to the release branch. A tag-only config must not use them.
 const BRANCH_WRITING_PLUGINS = ['@semantic-release/git', '@semantic-release/changelog'];
 
+// Lifecycle keys semantic-release also accepts at the top level of a config, each
+// taking plugin entries that override `plugins` for that step.
+const LIFECYCLE_STEPS = [
+  'verifyConditions', 'analyzeCommits', 'verifyRelease', 'generateNotes',
+  'prepare', 'publish', 'addChannel', 'success', 'fail',
+];
+
+// The module name of a plugin entry: 'name', ['name', options] or { path: 'name', ... }.
+function pluginName(entry) {
+  if (Array.isArray(entry)) return pluginName(entry[0]);
+  if (entry && typeof entry === 'object') return entry.path;
+  return entry;
+}
+
 // Returns `config` unchanged, or throws when it would still write to the release
 // branch, so a half-migrated config fails when semantic-release loads it rather
 // than pushing a commit the branch rules reject.
 function tagOnly(config) {
-  const names = (config.plugins || []).map((p) => (Array.isArray(p) ? p[0] : p));
-  const offending = names.filter((n) => BRANCH_WRITING_PLUGINS.includes(n));
+  const entries = [config.plugins, ...LIFECYCLE_STEPS.map((step) => config[step])]
+    .flatMap((v) => (v === undefined || v === null ? [] : Array.isArray(v) ? v : [v]));
+  const names = entries.map(pluginName).filter((n) => typeof n === 'string');
+  const offending = [...new Set(names.filter((n) => BRANCH_WRITING_PLUGINS.includes(n)))];
   if (offending.length) {
     throw new Error(
       `tag-only release config must not use ${offending.join(', ')}: ` +

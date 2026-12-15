@@ -388,6 +388,19 @@ describe("tag-only release helpers", () => {
     }
   }
 
+  it("tagOnly() rejects a { path } plugin entry", () => {
+    const config = loadConfig({ GITHUB_REF_NAME: "main" });
+    const sdk = { ...config, plugins: [...config._helpers.plugins({ changelog: false }), { path: "@semantic-release/git", assets: [] }] };
+    assert.throws(() => config._helpers.tagOnly(sdk), /@semantic-release\/git/);
+  });
+
+  it("tagOnly() rejects branch-writing plugins in a top-level lifecycle override", () => {
+    const config = loadConfig({ GITHUB_REF_NAME: "main" });
+    const plugins = config._helpers.plugins({ changelog: false });
+    assert.throws(() => config._helpers.tagOnly({ ...config, plugins, prepare: ["@semantic-release/git"] }), /@semantic-release\/git/);
+    assert.throws(() => config._helpers.tagOnly({ ...config, plugins, prepare: { path: "@semantic-release/changelog" } }), /changelog/);
+  });
+
   it("tagOnly() rejects the default plugins, which include the changelog", () => {
     const config = loadConfig({ GITHUB_REF_NAME: "main" });
     assert.throws(() => config._helpers.tagOnly(config), /@semantic-release\/changelog/);
