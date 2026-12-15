@@ -57,7 +57,9 @@ on:
         description: >-
           SDK language. js, python, csharp, go, rust and java can get fix PRs; other
           languages (php, d) have no shared toolchain setup and get the analysis only.
-        required: true
+          Defaults to `language` in the repo's .github/sdk-agent.yml.
+        required: false
+        default: ''
         type: string
       repo-name:
         description: 'Repository name shown in Slack (e.g. orchestration-cluster-api-js).'
@@ -66,8 +68,10 @@ on:
       verify-commands:
         description: >-
           Newline-separated commands that define "verified" for this repo. A fix
-          is opened as a PR only when they all pass.
-        required: true
+          is opened as a PR only when they all pass. Defaults to `verify-commands`
+          in the repo's .github/sdk-agent.yml (never its spec-refresh-commands).
+        required: false
+        default: ''
         type: string
       verify-artifacts:
         description: 'Newline-separated globs of tracked files the verify commands may regenerate.'
@@ -154,8 +158,6 @@ jobs:
       fix-reason: ${{ steps.decide.outputs.reason }}
       head-sha: ${{ steps.bundle.outputs.head-sha }}
     env:
-      VERIFY_COMMANDS: ${{ inputs.verify-commands }}
-      VERIFY_ARTIFACTS: ${{ inputs.verify-artifacts }}
       EXTRA_INSTRUCTIONS: ${{ inputs.extra-instructions }}
     steps:
       - name: Check out the SDK repository at the failed commit
@@ -185,6 +187,28 @@ jobs:
           } >> "$GITHUB_ENV"
           mkdir -p "${RUNNER_TEMP}/analysis"
 
+      # Read before the agent runs, and from the failed commit, which is already on the branch, never from the working
+      # tree: the commands are executed, and they are the gate the agent's work is
+      # checked against, so the agent must not be able to change them.
+      - name: Resolve the agent settings
+        id: settings
+        env:
+          INPUT_LANGUAGE: ${{ inputs.language }}
+          INPUT_VERIFY_COMMANDS: ${{ inputs.verify-commands }}
+          INPUT_VERIFY_ARTIFACTS: ${{ inputs.verify-artifacts }}
+        run: |
+          set -euo pipefail
+          ref="$GITHUB_SHA"
+          # A missing ref must fail here, not read as "no config file".
+          git rev-parse --verify --quiet "${ref}^{commit}" > /dev/null \
+            || { echo "::error::Cannot read .github/sdk-agent.yml: ${ref} is not a commit here."; exit 1; }
+          cfg="${RUNNER_TEMP}/sdk-agent.json"
+          : > "$cfg"
+          if git cat-file -e "${ref}:.github/sdk-agent.yml" 2>/dev/null; then
+            git show "${ref}:.github/sdk-agent.yml" | yq -o=json '.' > "$cfg"
+          fi
+          node "${SDK_INFRA}/scripts/agent-config.mjs" resolve --config "$cfg"
+
       - name: Collect the failed run's context
         id: context
         env:
@@ -196,7 +220,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           OPEN_FIX_PR: ${{ inputs.open-fix-pr }}
-          LANGUAGE: ${{ inputs.language }}
+          LANGUAGE: ${{ steps.settings.outputs.language }}
           HAS_VAULT: ${{ secrets.VAULT_ADDR != '' }}
           REF: ${{ github.ref }}
           REF_NAME: ${{ github.ref_name }}
@@ -236,7 +260,7 @@ jobs:
         continue-on-error: true
         uses: ./.sdk-infra/actions/setup-sdk-toolchain
         with:
-          language: ${{ inputs.language }}
+          language: ${{ steps.settings.outputs.language }}
           # The agent runs here: a cache it saved would be restored by the
           # release jobs on this branch.
           cache: 'false'
@@ -248,8 +272,6 @@ jobs:
         id: deps
         if: steps.toolchain.outcome == 'success'
         continue-on-error: true
-        env:
-          LANGUAGE: ${{ inputs.language }}
         run: |
           set -euo pipefail
           case "$LANGUAGE" in

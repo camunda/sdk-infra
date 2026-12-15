@@ -306,3 +306,24 @@ test('release failure analysis guards cannot be defeated by pipefail or paginati
   assert.equal(creates.length, 1);
   assert.match(creates[0], /--draft/, 'fix PRs must be opened as drafts');
 });
+
+test('agent workflows read .github/sdk-agent.yml from a trusted ref before the agent runs', () => {
+  const refs = {
+    'sdk-agent-example-coverage.yml': /ref="origin\/\$\{BASE\}"/,
+    'sdk-agent-pr-followup.yml': /--json baseRefName[^\n]*\n\s*ref="origin\/\$\{base\}"/,
+    'sdk-release-failure-analysis.yml': /ref="\$GITHUB_SHA"/,
+  };
+  for (const [name, ref] of Object.entries(refs)) {
+    const text = code(read(name));
+    const resolveAt = text.indexOf('name: Resolve the agent settings');
+    const agentAt = text.indexOf('name: Run Copilot CLI');
+    assert.ok(resolveAt > 0 && resolveAt < agentAt, `${name}: settings must be resolved before the agent runs`);
+    const step = text.slice(resolveAt, text.indexOf('\n      - name:', resolveAt + 1));
+    assert.match(step, ref, `${name}: wrong ref for the config`);
+    // From git, never the working tree, which the agent can edit.
+    assert.match(step, /git show "\$\{ref\}:\.github\/sdk-agent\.yml"/, `${name}: read the config with git show`);
+    assert.doesNotMatch(step, /(cat|yq[^|\n]*) \.github\/sdk-agent\.yml/, `${name}: must not read the working-tree copy`);
+    // The verify settings reach the job only through the resolve step.
+    assert.doesNotMatch(text, /^\s+VERIFY_(COMMANDS|ARTIFACTS): \$\{\{ inputs\./m, `${name}: job env must not bypass the resolve step`);
+  }
+});
