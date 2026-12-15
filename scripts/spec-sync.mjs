@@ -93,13 +93,15 @@ export function verify(cfg, { base, start, sha, cwd = process.cwd() }) {
       }
       const [tree, ...rest] = mt.stdout.split('\0');
       const conflicted = new Set(rest.slice(0, Math.max(0, rest.indexOf(''))));
-      for (const f of changedFiles(cwd, first, commit)) {
-        if (allowed(cfg, f)) continue;
-        if (conflicted.has(f)) {
-          errors.push(`merge ${commit} resolves a conflict in ${f}, which is neither generated nor a spec artifact`);
-        } else if (tryGit(cwd, 'rev-parse', '-q', '--verify', `${commit}:${f}`) !== tryGit(cwd, 'rev-parse', '-q', '--verify', `${tree}:${f}`)) {
-          errors.push(`merge ${commit} changes ${f} to something other than the clean merge of ${first} and ${merged}`);
-        }
+      // Compared with the clean merge rather than with the first parent, so keeping the
+      // first parent's version of a file the base changed (reverting the base) fails
+      // too. The tree diff also covers file modes.
+      for (const f of conflicted) {
+        if (!allowed(cfg, f)) errors.push(`merge ${commit} resolves a conflict in ${f}, which is neither generated nor a spec artifact`);
+      }
+      for (const f of changedFiles(cwd, tree, commit)) {
+        if (allowed(cfg, f) || conflicted.has(f)) continue;
+        errors.push(`merge ${commit} changes ${f} to something other than the clean merge of ${first} and ${merged}`);
       }
     } else {
       errors.push(`${commit} has ${parents.length} parents`);

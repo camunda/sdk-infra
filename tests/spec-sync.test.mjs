@@ -170,6 +170,22 @@ describe('spec-sync verify', () => {
       r.cleanup();
     });
 
+    it("rejects a merge that keeps the branch's old version of a file the base fixed", () => {
+      const r = repo();
+      r.git('checkout', '-q', '-b', 'sync');
+      const start = r.commit('sync', { 'src/gen/a.ts': 'sync' });
+      r.git('checkout', '-q', 'main');
+      r.commit('base fixes the file', { 'src/hand.ts': 'h2' });
+      r.git('checkout', '-q', 'sync');
+      spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'merge', '-q', '--no-commit', 'main'], { cwd: r.dir });
+      r.git('checkout', '-q', start, '--', 'src/hand.ts');
+      r.git('-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'core.editor=true', 'commit', '-q', '--no-edit');
+      const sha = r.git('rev-parse', 'HEAD');
+      assert.equal(r.git('show', 'HEAD:src/hand.ts'), 'h1');
+      assert.match(verify(CFG, { base: 'main', start, sha, cwd: r.dir }).join('\n'), /src\/hand\.ts/);
+      r.cleanup();
+    });
+
     it('rejects a merge of a commit that is not on the base', () => {
       const r = repo();
       r.git('checkout', '-q', '-b', 'sync');
@@ -185,11 +201,13 @@ describe('spec-sync verify', () => {
   });
 });
 
-// The refresh step's bash, as written in the workflow.
+// The merge and refresh steps' bash, as written in the workflow, run back to back (the
+// toolchain steps between them do nothing here). The merge step only ever exits to fail.
 const hasYq = spawnSync('yq', ['--version']).status === 0;
+const step = (job, name) => execFileSync('yq', ['-r', `.jobs.${job}.steps[] | select(.name == "${name}") | .run`,
+  path.join(ROOT, '.github/workflows/sdk-spec-sync.yml')], { encoding: 'utf8' });
 const refreshScript = hasYq
-  ? execFileSync('yq', ['-r', '.jobs.refresh.steps[] | select(.name == "Merge the base, refresh the spec and regenerate") | .run',
-      path.join(ROOT, '.github/workflows/sdk-spec-sync.yml')], { encoding: 'utf8' })
+  ? `${step('refresh', 'Merge the moved base')}\n${step('refresh', 'Refresh the spec and regenerate')}`
   : '';
 
 describe('sdk-spec-sync.yml refresh step', { skip: !hasYq && 'yq is not installed' }, () => {
@@ -263,6 +281,15 @@ describe('sdk-spec-sync.yml refresh step', { skip: !hasYq && 'yq is not installe
     r.cleanup();
   });
 
+  it('fails when an earlier line of a multi-line command fails', () => {
+    const r = repoWithOrigin();
+    const start = r.git('rev-parse', 'HEAD');
+    const { status } = run(r, { start, upstream: '{"new":true}', regenerate: 'false\ntrue' });
+    assert.equal(status.status, 'failed');
+    assert.match(status.reason, /regenerate command failed/);
+    r.cleanup();
+  });
+
   it('merges a moved base, taking its side of conflicts in generated code', () => {
     const r = repoWithOrigin();
     r.git('checkout', '-q', '-b', 'spec-sync/main');
@@ -293,10 +320,7 @@ describe('sdk-spec-sync.yml refresh step', { skip: !hasYq && 'yq is not installe
 
 // The publish step's bash, as written in the workflow, with `gh` stubbed and the
 // authenticated GitHub remote redirected to a local bare repository.
-const publishScript = hasYq
-  ? execFileSync('yq', ['-r', '.jobs.publish.steps[] | select(.name == "Push and open or update pull requests") | .run',
-      path.join(ROOT, '.github/workflows/sdk-spec-sync.yml')], { encoding: 'utf8' })
-  : '';
+const publishScript = hasYq ? step('publish', 'Push and open or update pull requests') : '';
 
 describe('sdk-spec-sync.yml publish step', { skip: !hasYq && 'yq is not installed' }, () => {
   const SPEC = (paths) => JSON.stringify({ openapi: '3.0.3', info: { title: 'A', version: '1' }, paths, components: { schemas: {} } });
@@ -311,7 +335,7 @@ echo "$*" >> "$GH_STUB_LOG"
 case "$1 $2" in
   "pr list") printf '%s\\n' "\${GH_STUB_PR:-}" ;;
   "pr create") echo "https://github.com/o/r/pull/7" ;;
-  "pr view") ;;
+  "pr view") printf '%s\\n' "\${GH_STUB_VIEW:-}" ;;
 esac
 `, { mode: 0o755 });
   });
@@ -361,7 +385,7 @@ esac
     return sha;
   }
 
-  function publish(c, { pr = '' } = {}) {
+  function publish(c, { pr = '', view = '' } = {}) {
     const log = path.join(c.dir, 'gh.log');
     writeFileSync(log, '');
     const res = spawnSync('bash', ['-c', publishScript], {
@@ -370,7 +394,7 @@ esac
       env: {
         ...process.env,
         PATH: `${path.join(tmp, 'bin')}:${process.env.PATH}`,
-        GH_STUB_LOG: log, GH_STUB_PR: pr, GH_TOKEN: 'tok', APP_TOKEN: 'tok',
+        GH_STUB_LOG: log, GH_STUB_PR: pr, GH_STUB_VIEW: view, GH_TOKEN: 'tok', APP_TOKEN: 'tok',
         GITHUB_REPOSITORY: 'o/r', GITHUB_REPOSITORY_OWNER: 'o', GITHUB_STEP_SUMMARY: path.join(c.dir, 'summary.md'),
         RUNNER_TEMP: c.dir, BASES: '["main"]', PREFIX: 'spec-sync/', SPEC_PATH: 'external-spec/bundled/rest-api.bundle.json',
         HOLD_LABEL: 'agent-hold', RUN_URL: 'https://example.invalid/run',
@@ -431,5 +455,40 @@ esac
     assert.match(output, /moved while it was being refreshed/);
     assert.equal(remoteHead, moved);
     assert.notEqual(remoteHead, sha);
+  });
+
+  // An unchanged branch with an open PR: the publish job repairs the PR's title and
+  // hold label from what the branch holds.
+  function unchangedWithOpenPr(c, spec) {
+    const main = c.git(c.work, 'rev-parse', 'origin/main');
+    const head = result(c, { from: main, files: { 'external-spec/bundled/rest-api.bundle.json': spec } });
+    c.git(c.work, 'push', '-q', 'origin', `${head}:refs/heads/spec-sync/main`);
+    writeFileSync(path.join(c.dir, 'results', 'spec-sync-0', 'status.json'),
+      JSON.stringify({ base: 'main', branch: 'spec-sync/main', status: 'unchanged', reason: '', open: '7' }));
+    return head;
+  }
+
+  it('retitles an open PR on an unchanged branch whose title is stale', () => {
+    const c = setup();
+    unchangedWithOpenPr(c, SPEC({ '/widgets': OP }));
+    const { res, gh, output } = publish(c, { pr: '7', view: JSON.stringify({ title: 'chore(gen): sync upstream spec', body: 'x' }) });
+    assert.equal(res.status, 0, output);
+    assert.match(gh, /^pr edit 7 .*--title feat\(gen\): sync upstream spec \(\+1 operation\)/m);
+  });
+
+  it('adds the hold label to a breaking open PR, and leaves a correct one alone', () => {
+    const c = setup();
+    // The base has /widgets; the branch removes it.
+    const main = c.git(c.work, 'rev-parse', 'origin/main');
+    c.git(c.work, 'checkout', '-q', '-B', 'base2', main);
+    writeFileSync(path.join(c.work, 'external-spec/bundled/rest-api.bundle.json'), SPEC({ '/widgets': OP }));
+    c.git(c.work, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qam', 'base has widgets');
+    c.git(c.work, 'push', '-q', 'origin', 'HEAD:main');
+    c.git(c.pub, 'fetch', '-q', 'origin');
+    unchangedWithOpenPr(c, SPEC({}));
+    const { res, gh, output } = publish(c, { pr: '7', view: JSON.stringify({ title: 'feat(gen): sync upstream spec', body: 'Breaking:\n- GET /widgets: operation removed\n\nBREAKING CHANGE: the upstream spec removes or narrows 1 part(s) of the API, listed above.\n\nSynced' }) });
+    assert.equal(res.status, 0, output);
+    assert.doesNotMatch(gh, /--title/);
+    assert.match(gh, /--add-label agent-hold/);
   });
 });

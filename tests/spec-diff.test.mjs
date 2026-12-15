@@ -189,6 +189,67 @@ describe('spec-diff classification', () => {
     assert.match(r.body, /request body is now optional/);
   });
 
+  // Review cases from camunda/sdk-infra#163.
+  it('follows reusable request bodies to judge a schema both sides use strictly', () => {
+    const r = change((s) => {
+      s.components.requestBodies = { OwnerBody: { required: true, content: { 'application/json': { schema: { $ref: '#/components/schemas/Owner' } } } } };
+      s.paths['/owners'] = { post: { operationId: 'createOwner', requestBody: { $ref: '#/components/requestBodies/OwnerBody' }, responses: { 200: { description: 'OK' } } } };
+    });
+    assert.equal(r.kind, 'feat');
+    const s2 = spec();
+    s2.components.requestBodies = { OwnerBody: { required: true, content: { 'application/json': { schema: { $ref: '#/components/schemas/Owner' } } } } };
+    s2.paths['/owners'] = { post: { operationId: 'createOwner', requestBody: { $ref: '#/components/requestBodies/OwnerBody' }, responses: { 200: { description: 'OK' } } } };
+    const s3 = structuredClone(s2);
+    s3.components.schemas.Owner.properties.email = { type: 'string' };
+    s3.components.schemas.Owner.required = ['email'];
+    assert.equal(classify(s2, s3).kind, 'breaking');
+  });
+
+  it('calls a type added to an untyped request property breaking, and to a response-only one a fix', () => {
+    const untyped = (s) => { s.components.schemas.WidgetRequest.properties.meta = {}; s.components.schemas.Owner.properties.meta = {}; };
+    const a = spec(); untyped(a);
+    const req = structuredClone(a); req.components.schemas.WidgetRequest.properties.meta = { type: 'string' };
+    const res = structuredClone(a); res.components.schemas.Owner.properties.meta = { type: 'string' };
+    assert.equal(classify(a, req).kind, 'breaking');
+    assert.equal(classify(a, res).kind, 'fix');
+  });
+
+  it('calls requiring an inherited request property breaking', () => {
+    const a = spec();
+    a.components.schemas.WidgetRequest = { allOf: [{ type: 'object', properties: { name: { type: 'string' } } }] };
+    const b = structuredClone(a);
+    b.components.schemas.WidgetRequest.required = ['name'];
+    assert.equal(classify(a, b).kind, 'breaking');
+  });
+
+  it('calls an allOf member that adds a requirement to a request breaking, and one that only adds fields a feat', () => {
+    const a = spec();
+    a.components.schemas.WidgetRequest = { allOf: [{ $ref: '#/components/schemas/Tag' }] };
+    const strict = structuredClone(a); strict.components.schemas.WidgetRequest.allOf.push({ required: ['label'] });
+    const loose = structuredClone(a); loose.components.schemas.WidgetRequest.allOf.push({ properties: { note: {} } });
+    assert.equal(classify(a, strict).kind, 'breaking');
+    assert.equal(classify(a, loose).kind, 'feat');
+  });
+
+  it('compares parameters that carry their schema in content', () => {
+    const a = spec();
+    a.paths['/widgets/{id}'].get.parameters.push({ name: 'f', in: 'query', content: { 'application/json': { schema: { type: 'string' } } } });
+    const typed = structuredClone(a); typed.paths['/widgets/{id}'].get.parameters[2].content['application/json'].schema.type = 'integer';
+    const dropped = structuredClone(a); dropped.paths['/widgets/{id}'].get.parameters[2].content = { 'text/plain': { schema: { type: 'string' } } };
+    assert.equal(classify(a, typed).kind, 'breaking');
+    assert.equal(classify(a, dropped).kind, 'breaking');
+  });
+
+  it('keeps literal values whole, even under a "description" key', () => {
+    const a = spec();
+    a.components.schemas.Owner.properties.name.default = { description: 'a' };
+    a.paths['/widgets'].post['x-meta'] = { description: 'a' };
+    const dflt = structuredClone(a); dflt.components.schemas.Owner.properties.name.default = { description: 'b' };
+    const ext = structuredClone(a); ext.paths['/widgets'].post['x-meta'] = { description: 'b' };
+    assert.equal(classify(a, dflt).kind, 'fix');
+    assert.equal(classify(a, ext).kind, 'fix');
+  });
+
   it('lets the most severe finding decide', () => {
     const r = change((s) => {
       s.paths['/gadgets'] = { get: { operationId: 'listGadgets', responses: { 200: { description: 'OK' } } } };
