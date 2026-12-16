@@ -533,6 +533,9 @@ esac
     assert.equal(at(/^pr edit 7 .*--title feat\(gen\)/), prHead);
     assert.equal(at(/^pr edit 7 --repo o\/r --add-label agent-hold/), prHead);
     assert.equal(at(/^pr merge 7 .*--disable-auto/), prHead);
+    // And again once the new head is pushed, for a request queued in between.
+    const after = gh.split('\n').filter((l) => /^pr merge 7 .*--disable-auto/.test(l)).map((l) => l.split(' @')[1]);
+    assert.ok(after.includes(sha), gh);
   });
 
   it('refuses to publish when an empty branch prefix makes the sync branch the base', () => {
