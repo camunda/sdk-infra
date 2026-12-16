@@ -335,6 +335,12 @@ jobs:
             # trailer in any of them would skip CI and the release on the base branch, and
             # a breaking-change footer would release a major under python-semantic-release.
             # Checked before queueing, since a later sweep may come too late.
+            # gh returns at most the first 100 commits; a longer PR cannot be checked in
+            # full, so it waits for a human rather than counting as clean.
+            if [ "$(jq '.commits | length' /tmp/pr.json)" -ge 100 ]; then
+              printf 'it has more commits than a single page reports'
+              return
+            fi
             jq -r '.commits[] | "\(.messageHeadline)\n\(.messageBody)"' /tmp/pr.json > /tmp/commit-messages.txt
             if grep -iE '\[[[:space:]]*(skip[[:space:]]+ci|ci[[:space:]]+skip|no[[:space:]]+ci|skip[[:space:]]+actions|actions[[:space:]]+skip)[[:space:]]*\]|^[[:space:]]*skip-checks[[:space:]]*:' /tmp/commit-messages.txt >/dev/null; then
               printf 'a commit message contains a CI-skip directive'

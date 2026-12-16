@@ -134,5 +134,9 @@ describe('auto-merge merge policy', { skip: !hasYq && 'yq is not installed' }, (
     assert.match(check(bang, 'merge'), /commit header marks a breaking change, and merge-method `merge`/);
     assert.match(check(bang, 'rebase'), /`rebase`/);
     assert.equal(check(bang, 'squash'), '');
+    // gh stops at 100 commits, so a PR that reaches the limit is never judged clean.
+    const many = Array.from({ length: 100 }, (_, i) => ({ messageHeadline: `fix: ${i}`, messageBody: '' }));
+    assert.match(check(many), /more commits than a single page reports/);
+    assert.equal(check(many.slice(0, 99)), '');
   });
 });
