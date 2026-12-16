@@ -25,8 +25,8 @@ const fn = hasYq
 
 const POLICY = 'stable/*: chore fix\nmain: chore fix feat\n';
 
-function reason({ base, title, body = '', policy = POLICY, method = 'squash' }) {
-  return execFileSync('bash', ['-c', `${fn}\npolicy_reason "$1" "$2" "$3"`, 'x', base, title, body], {
+function reason({ base, title, body = '', policy = POLICY, method = 'squash', queued = '' }) {
+  return execFileSync('bash', ['-c', `${fn}\npolicy_reason "$1" "$2" "$3" "$4"`, 'x', base, title, body, queued], {
     encoding: 'utf8',
     env: { ...process.env, MERGE_POLICY: policy, MERGE_METHOD: method },
   });
@@ -66,6 +66,18 @@ describe('auto-merge merge policy', { skip: !hasYq && 'yq is not installed' }, (
     assert.match(reason({ base: 'main', title: 'chore: x', method: 'merge' }), /needs merge-method `squash`, not `merge`/);
     assert.match(reason({ base: 'main', title: 'chore: x', method: 'rebase' }), /not `rebase`/);
     assert.equal(reason({ base: 'main', title: 'chore: x', method: 'rebase', policy: '' }), '');
+  });
+
+  it('reads breaking-change footers as the commit parser does', () => {
+    for (const body of ['Breaking Change: removed API', '* BREAKING CHANGE: removed API', '  breaking-change: x', '| BREAKING CHANGE x']) {
+      assert.match(reason({ base: 'main', title: 'fix: x', body, policy: '' }), /breaking-change footer/, body);
+    }
+  });
+
+  it('withdraws a request queued with a method other than the configured one', () => {
+    assert.match(reason({ base: 'stable/10', title: 'chore: x', queued: 'REBASE' }), /queued to merge with `rebase`, not `squash`/);
+    assert.match(reason({ base: 'stable/10', title: 'chore: x', queued: 'MERGE' }), /`merge`/);
+    assert.equal(reason({ base: 'stable/10', title: 'chore: x', queued: 'SQUASH' }), '');
   });
 
   it('does not read prose mentioning breaking changes as a footer', () => {

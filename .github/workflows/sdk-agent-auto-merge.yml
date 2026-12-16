@@ -233,7 +233,7 @@ jobs:
           # prints why `$1` (base), `$2` (title) and `$3` (body) may not merge unattended
           # under MERGE_POLICY, or nothing.
           policy_reason() {
-            local base=$1 title=$2 body=$3 rule glob types type listed
+            local base=$1 title=$2 body=$3 queued_method=${4:-} rule glob types type listed
             # Only a squash merge lands just the title and description. A merge or rebase
             # keeps every commit, whose own types and footers this cannot vouch for.
             if [ -n "${MERGE_POLICY//[[:space:]]/}" ] && [ "$MERGE_METHOD" != "squash" ]; then
@@ -241,8 +241,15 @@ jobs:
               printf 'merge-policy needs merge-method `squash`, not `%s`' "$MERGE_METHOD"
               return
             fi
-            # shellcheck disable=SC2016  # the backticks are markdown, not substitution
-            if grep -qE '^BREAKING[ -]CHANGE:' <<< "$body"; then
+            # A request someone queued with another method would merge that way, whatever
+            # this workflow is configured to use: withdraw it, and the next pass re-queues.
+            if [ -n "$queued_method" ] && [ "${queued_method,,}" != "${MERGE_METHOD,,}" ]; then
+              # shellcheck disable=SC2016  # the backticks are markdown, not substitution
+              printf 'it is queued to merge with `%s`, not `%s`' "${queued_method,,}" "$MERGE_METHOD"
+              return
+            fi
+            # Matches notes as conventional-commits-parser does: any case, after spaces, | or *.
+            if grep -qiE '^[[:space:]|*]*BREAKING[ -]CHANGE[:[:space:]]' <<< "$body"; then
               printf 'its description carries a breaking-change footer'
               return
             fi
@@ -298,7 +305,8 @@ jobs:
               return
             fi
 
-            policy="$(policy_reason "$(jq -r .baseRefName /tmp/pr.json)" "$(jq -r .title /tmp/pr.json)" "$(jq -r .body /tmp/pr.json)")"
+            policy="$(policy_reason "$(jq -r .baseRefName /tmp/pr.json)" "$(jq -r .title /tmp/pr.json)" \
+              "$(jq -r .body /tmp/pr.json)" "$(jq -r '.autoMergeRequest.mergeMethod // ""' /tmp/pr.json)")"
             if [ -n "$policy" ]; then
               printf '%s' "$policy"
               return
