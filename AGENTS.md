@@ -134,7 +134,7 @@ The currently promoted stable major is set via the `CAMUNDA_SDK_CURRENT_STABLE_M
 
 | Action | Purpose |
 |---|---|
-| `actions/start-camunda/` | Start Docker-based Camunda stack for integration tests |
+| `actions/start-camunda/` | Start Docker-based Camunda stack for integration tests. Configures `mirror.gcr.io` as the Docker daemon's Docker Hub mirror first (Linux; `registry-mirror: ''` opts out), see its README |
 | `actions/stop-camunda/` | Stop and clean up Docker stack |
 | `actions/sync-readme-snippets/` | Sync README code blocks from source-of-truth example files |
 | `actions/check-example-coverage/` | Verify operation-map coverage against OpenAPI spec |

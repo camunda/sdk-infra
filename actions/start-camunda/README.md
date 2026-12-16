@@ -1,0 +1,66 @@
+# start-camunda
+
+Starts a Camunda Docker Compose stack for integration tests, then waits until
+Camunda's health endpoint answers. Pair it with [`stop-camunda`](../stop-camunda/action.yml),
+which captures the container logs and tears the stack down.
+
+```yaml
+- uses: camunda/sdk-infra/actions/start-camunda@v1
+  with:
+    stack: full
+    version: 8.10.0
+```
+
+## Inputs
+
+| Input | Default | Description |
+| --- | --- | --- |
+| `stack` | `simple` | `simple` (Camunda only) or `full` (Camunda, Elasticsearch and Connectors). |
+| `version` | from `docker/.env` | Camunda image tag. |
+| `connectors-version` | from `docker/.env` | Connectors bundle version. |
+| `elastic-version` | from `docker/.env` | Elasticsearch version. |
+| `max-attempts` | `60` | Health checks to make, 5 seconds apart. |
+| `docker-dir` | the bundled `docker/` | Directory holding `docker-compose.yaml` and `docker-compose-full.yaml`. |
+| `registry-mirror` | `https://mirror.gcr.io` | Docker Hub registry mirror for the Docker daemon. Empty disables it. |
+
+## Docker Hub registry mirror
+
+Docker Hub rate-limits anonymous pulls, and the shared GitHub runners share
+the anonymous allowance, so busy periods fail `docker compose up` with
+`429 Too Many Requests` (camunda/sdk-infra#168). Before starting the stack, the
+action therefore adds `registry-mirror` (Google's Docker Hub pull-through cache
+by default) to `/etc/docker/daemon.json` and restarts the Docker daemon.
+
+- **Docker Hub is still the fallback.** The daemon pulls from Docker Hub
+  whenever the mirror does not have an image, so the mirror is never worse than
+  pulling directly. Pinned versions (`8.10.0`) are served by the mirror; moving
+  tags such as `8.11-SNAPSHOT` may be missing from it or stale, in which case
+  those images come from Docker Hub, or a cached older build of the tag is used.
+  Set `registry-mirror: ''` if a job must always get the newest build of a
+  moving tag.
+- **Existing settings are kept.** Other `daemon.json` keys and mirrors are
+  preserved, with this mirror put first. The file keeps its mode and owner, so
+  a private config (it can hold proxy credentials) stays private.
+- **Linux runners only.** On other runners the step does nothing.
+- **Falls back rather than failing.** If the mirror cannot be configured (no
+  `jq`, no passwordless `sudo`, Docker not run by systemd, an unreadable,
+  unwritable or invalid
+  `daemon.json`, an input that is not a valid `http(s)` URL, or a config that
+  `dockerd --validate` rejects), the action warns, leaves the daemon untouched
+  and pulls from Docker Hub directly. It also skips the mirror when containers
+  are already running (or cannot be listed), such as a job's service
+  containers, because restarting the daemon would stop them. If Docker does
+  not come back after the restart, the previous config is restored and Docker
+  restarted again. The step fails only if Docker is still not running then,
+  since the stack could not start without it anyway.
+
+The configured mirrors are printed from `docker info` in the
+"Configure Docker Hub registry mirror" step.
+
+To opt out:
+
+```yaml
+- uses: camunda/sdk-infra/actions/start-camunda@v1
+  with:
+    registry-mirror: ''
+```

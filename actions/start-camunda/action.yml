@@ -37,6 +37,10 @@ inputs:
     description: 'Path to the Docker Compose directory. Defaults to the action bundled files.'
     required: false
     default: ''
+  registry-mirror:
+    description: 'Docker Hub registry mirror for the Docker daemon (Linux runners only), so pulls avoid the anonymous rate limit. Empty disables it.'
+    required: false
+    default: 'https://mirror.gcr.io'
 
 runs:
   using: composite
@@ -71,6 +75,12 @@ runs:
         if [ -n "${{ inputs.elastic-version }}" ]; then
           echo "ELASTIC_VERSION=${{ inputs.elastic-version }}" >> $GITHUB_ENV
         fi
+
+    - name: Configure Docker Hub registry mirror
+      shell: bash
+      env:
+        REGISTRY_MIRROR: ${{ inputs.registry-mirror }}
+      run: bash "${{ github.action_path }}/configure-registry-mirror.sh"
 
     - name: Start stack
       shell: bash
