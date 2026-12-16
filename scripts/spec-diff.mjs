@@ -47,26 +47,29 @@ const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const UNORDERED_KEYS = new Set(['allOf', 'anyOf', 'oneOf', 'required']);
 
 /** JSON with object keys sorted, so key order never reads as a change, and unordered lists sorted. */
-export function canonical(value, key) {
+// Inside literal data (defaults, enums, consts, x-* payloads) every list keeps its order.
+export function canonical(value, key, literal = false) {
   if (Array.isArray(value)) {
-    const items = value.map((v) => canonical(v));
-    if (UNORDERED_KEYS.has(key)) items.sort();
+    const items = value.map((v) => canonical(v, undefined, literal));
+    if (!literal && UNORDERED_KEYS.has(key)) items.sort();
     return `[${items.join(',')}]`;
   }
-  if (isObj(value)) return `{${Object.keys(value).sort().map((k) => `${JSON.stringify(k)}:${canonical(value[k], k)}`).join(',')}}`;
+  if (isObj(value)) {
+    return `{${Object.keys(value).sort().map((k) => `${JSON.stringify(k)}:${canonical(value[k], k, literal || isLiteral(k))}`).join(',')}}`;
+  }
   return JSON.stringify(value);
 }
 
 // Keys whose values are data, not spec structure: kept verbatim, so a "description"
 // key inside a default value or an extension payload is never taken for documentation.
-const LITERAL_KEYS = new Set(['default', 'enum', 'const', 'mapping']);
+const LITERAL_KEYS = new Set(['default', 'enum', 'const', 'mapping', 'security']);
 const isLiteral = (k) => LITERAL_KEYS.has(k) || k.startsWith('x-');
 
 // Keys whose value is a map from user-chosen names (property names, media types, link
 // names, header names, ...) to objects, so an entry may be called "description".
 const MAP_KEYS = new Set(['properties', 'patternProperties', 'dependentSchemas', '$defs', 'definitions',
   'paths', 'responses', 'content', 'headers', 'encoding', 'links', 'callbacks', 'parameters',
-  'schemas', 'requestBodies', 'securitySchemes', 'variables']);
+  'schemas', 'requestBodies', 'securitySchemes', 'variables', 'scopes']);
 
 /**
  * `value` without documentation keys, at any depth. Entries of name maps are kept even
@@ -197,7 +200,7 @@ function declared(schema, acc = { keys: {}, required: new Set(), properties: {} 
   if (!isObj(schema) || seen.has(schema)) return acc;
   seen.add(schema);
   for (const k of CONSTRAINT_KEYS) if (k in schema && !SCHEMA_LISTS.includes(k)) acc.keys[k] ??= canonical(schema[k]);
-  if ('additionalProperties' in schema) acc.keys.additionalProperties ??= canonical(schema.additionalProperties);
+  for (const k of ['additionalProperties', 'items']) if (k in schema) acc.keys[k] ??= canonical(schema[k]);
   for (const r of schema.required ?? []) acc.required.add(r);
   for (const [n, v] of Object.entries(schema.properties ?? {})) acc.properties[n] ??= v;
   for (const m of schema.allOf ?? []) declared(m, acc, seen);
@@ -266,8 +269,8 @@ function compareSchema(a, b, where, add, dir, seen = new Set()) {
   }
 
   if (Array.isArray(a.enum) || Array.isArray(b.enum)) {
-    const aEnum = (a.enum ?? []).map((v) => canonical(v));
-    const bEnum = (b.enum ?? []).map((v) => canonical(v));
+    const aEnum = (a.enum ?? []).map((v) => canonical(v, undefined, true));
+    const bEnum = (b.enum ?? []).map((v) => canonical(v, undefined, true));
     const removed = aEnum.filter((v) => !bEnum.includes(v));
     const added = bEnum.filter((v) => !aEnum.includes(v));
     if (removed.length) add('breaking', `${where}: enum values removed: ${removed.join(', ')}`);
@@ -302,7 +305,11 @@ function compareSchema(a, b, where, add, dir, seen = new Set()) {
       // An added allOf member is one more constraint every value must meet: breaking
       // for requests when it rejects something the schema accepted, a feat otherwise.
       const existing = declared({ ...b, allOf: (b.allOf ?? []).filter((m) => !addedMembers.includes(m)) });
-      const constrains = key === 'allOf' && dir !== RESPONSE_ONLY && addedMembers.some((m) => constrainsBeyond(m, existing));
+      // A new oneOf alternative can make a value match twice and so be rejected; overlap
+      // cannot be ruled out in general, so for requests it counts as breaking.
+      const constrains = dir !== RESPONSE_ONLY && (
+        (key === 'allOf' && addedMembers.some((m) => constrainsBeyond(m, existing)))
+        || (key === 'oneOf' && (a.oneOf ?? []).length > 0));
       add(constrains ? 'breaking' : 'feat', `${where}: ${addedMembers.length} ${key} member(s) added`);
     }
     if (aLeft.length > paired) add('breaking', `${where}: ${aLeft.length - paired} ${key} member(s) removed`);
