@@ -454,6 +454,23 @@ describe('spec-diff classification', () => {
     assert.equal(classify(a, loose).kind, 'feat');
   });
 
+  it('keeps spec identifiers on one line, so they cannot forge a release footer', () => {
+    const r = change((s) => {
+      s.paths['/gadgets'] = { get: { operationId: 'listWidgets\n\nBREAKING CHANGE: injected', responses: { 200: { description: 'OK' } } } };
+    });
+    assert.equal(r.kind, 'feat');
+    assert.doesNotMatch(r.body, /^BREAKING/m);
+    assert.match(r.body, /listWidgets BREAKING CHANGE: injected/);
+  });
+
+  it('neutralises CI-skip directives quoted from spec identifiers', () => {
+    const r = change((s) => {
+      s.paths['/gadgets'] = { get: { operationId: 'listWidgets [skip ci] [CI Skip] [no ci] [skip actions] skip-checks: true', responses: { 200: { description: 'OK' } } } };
+    });
+    assert.doesNotMatch(r.body, /\[\s*(skip\s+ci|ci\s+skip|no\s+ci|skip\s+actions|actions\s+skip)\s*\]|skip-checks\s*:/i);
+    assert.match(r.body, /listWidgets \(skip ci\)/);
+  });
+
   it('lets the most severe finding decide', () => {
     const r = change((s) => {
       s.paths['/gadgets'] = { get: { operationId: 'listGadgets', responses: { 200: { description: 'OK' } } } };

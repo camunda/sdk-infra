@@ -464,7 +464,20 @@ export function diffSpecs(oldSpec, newSpec) {
   return findings;
 }
 
-const clip = (s) => (s.length > MAX_LINE ? `${s.slice(0, MAX_LINE - 1)}…` : s);
+// Finding text quotes spec identifiers, which may contain anything. Control characters
+// become spaces, so no identifier can start a line of the commit message (and forge a
+// release footer such as BREAKING CHANGE); only classify() writes footers.
+// GitHub skips push workflows when a commit message contains one of these directives
+// (and a skip-checks trailer), so an identifier quoting one would skip CI and release.
+const SKIP_DIRECTIVE = /\[\s*(skip\s+ci|ci\s+skip|no\s+ci|skip\s+actions|actions\s+skip)\s*\]/gi;
+const oneLine = (s) => String(s)
+  .replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, ' ')
+  .replace(SKIP_DIRECTIVE, (_, d) => `(${d})`)
+  .replace(/skip-checks\s*:/gi, 'skip-checks -');
+const clip = (s0) => {
+  const s = oneLine(s0);
+  return s.length > MAX_LINE ? `${s.slice(0, MAX_LINE - 1)}…` : s;
+};
 
 /** The classification and the commit message (title and body) a spec-sync PR should carry. */
 export function classify(oldSpec, newSpec) {
