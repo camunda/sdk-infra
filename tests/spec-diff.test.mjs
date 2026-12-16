@@ -382,6 +382,44 @@ describe('spec-diff classification', () => {
     assert.equal(classify(a, prepended).kind, 'feat');
   });
 
+  // Fourth review round on camunda/sdk-infra#163.
+  it('treats security requirements and scope names as data', () => {
+    const a = spec();
+    a.paths['/widgets'].post.security = [{ description: ['read'] }];
+    a.components.securitySchemes = { oauth: { type: 'oauth2', flows: { clientCredentials: { tokenUrl: 'https://x', scopes: { summary: 'Read summaries' } } } } };
+    const sec = structuredClone(a); sec.paths['/widgets'].post.security = [{ description: ['write'] }];
+    const scope = structuredClone(a); delete scope.components.securitySchemes.oauth.flows.clientCredentials.scopes.summary;
+    assert.notEqual(classify(a, sec).kind, 'chore');
+    assert.notEqual(classify(a, scope).kind, 'chore');
+  });
+
+  it('calls an allOf member that restricts array items breaking for requests', () => {
+    const a = spec();
+    a.components.schemas.WidgetRequest = { type: 'array', items: {}, allOf: [{ minItems: 0 }] };
+    const b = structuredClone(a); b.components.schemas.WidgetRequest.allOf.push({ type: 'array', items: { type: 'string' } });
+    assert.equal(classify(a, b).kind, 'breaking');
+  });
+
+  it('calls a new oneOf alternative in a request breaking, and in a response a feat', () => {
+    const a = spec();
+    a.components.schemas.WidgetRequest.properties.size = { oneOf: [{ type: 'integer' }] };
+    a.components.schemas.Owner.properties.size = { oneOf: [{ type: 'integer' }] };
+    const req = structuredClone(a); req.components.schemas.WidgetRequest.properties.size.oneOf.push({ type: 'number' });
+    const res = structuredClone(a); res.components.schemas.Owner.properties.size.oneOf.push({ type: 'number' });
+    assert.equal(classify(a, req).kind, 'breaking');
+    assert.equal(classify(a, res).kind, 'feat');
+  });
+
+  it('keeps list order inside literal data', () => {
+    const a = spec();
+    a.components.schemas.Owner.properties.name.default = { required: ['first', 'second'] };
+    a.components.schemas.Owner.properties.shape = { enum: [{ required: ['first', 'second'] }] };
+    const dflt = structuredClone(a); dflt.components.schemas.Owner.properties.name.default.required.reverse();
+    const en = structuredClone(a); en.components.schemas.Owner.properties.shape.enum[0].required.reverse();
+    assert.equal(classify(a, dflt).kind, 'fix');
+    assert.equal(classify(a, en).kind, 'breaking');
+  });
+
   it('lets the most severe finding decide', () => {
     const r = change((s) => {
       s.paths['/gadgets'] = { get: { operationId: 'listGadgets', responses: { 200: { description: 'OK' } } } };
