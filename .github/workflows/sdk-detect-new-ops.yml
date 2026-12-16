@@ -84,7 +84,8 @@ jobs:
           mkdir -p sdk-maps
           for repo in orchestration-cluster-api-js orchestration-cluster-api-python \
                       orchestration-cluster-api-csharp orchestration-cluster-api-go \
-                      orchestration-cluster-api-rust; do
+                      orchestration-cluster-api-rust orchestration-cluster-api-php \
+                      orchestration-cluster-api-dlang; do
             # Substituting an empty map on failure would make every operation look
             # uncovered and file a bogus issue against that SDK, so a fetch that
             # cannot be completed after retries has to stop the job instead.
@@ -129,6 +130,8 @@ jobs:
               { field: 'cs', label: 'CS',     repo: 'orchestration-cluster-api-csharp', key: (id) => id },
               { field: 'go', label: 'GO',     repo: 'orchestration-cluster-api-go',     key: (id) => id },
               { field: 'rs', label: 'RS',     repo: 'orchestration-cluster-api-rust',   key: (id) => id },
+              { field: 'php', label: 'PHP',   repo: 'orchestration-cluster-api-php',    key: (id) => id },
+              { field: 'd', label: 'D',       repo: 'orchestration-cluster-api-dlang',  key: (id) => id },
             ];
             for (const sdk of sdks) {
               sdk.keys = new Set(Object.keys(JSON.parse(fs.readFileSync('sdk-maps/' + sdk.repo + '.json', 'utf8'))));
@@ -218,6 +221,17 @@ jobs:
               { repo: 'orchestration-cluster-api-rust',    label: 'Rust',   field: 'rs',
                 generated: '`client/`',                                     pipeline: '`make generate`',
                 verify: '`make check`' },
+              // Neither repo's `make check` regenerates, so verify runs both.
+              { repo: 'orchestration-cluster-api-php',     label: 'PHP',    field: 'php',
+                generated: '`generated/`, `src/GeneratedOperations.php`, and `src/GeneratedAsyncOperations.php`', pipeline: '`make generate`',
+                verify: '`make generate && make check`' },
+              // D generates its examples and operation map (hook 07 of
+              // scripts/generate.d), so the usual hand-written example step
+              // would be overwritten by the next `make generate`.
+              { repo: 'orchestration-cluster-api-dlang',   label: 'D',      field: 'd',
+                generated: '`source/camunda/generated/`, `docs/`, `examples/operation-map.json`, and the generated `examples/<tag>.d` files (everything in `examples/` except `readme.d` and `topology.d`)', pipeline: '`make generate`',
+                verify: '`make generate && make check`',
+                examples: 'For each operation: run `make generate`, which writes the example region and the `examples/operation-map.json` entry from the spec (hook 07 of `scripts/generate.d`). Do not hand-edit those files: if the generated example needs changing, change `scripts/generate.d` and regenerate. If a new API tag adds an `examples/<tag>.d` file, add it to `generated-paths` in `.github/backport.yml` (see AGENTS.md).' },
             ];
 
             // Cross-repo work (per-SDK issues) needs the GitHub App token; without
@@ -323,13 +337,13 @@ jobs:
                   '|-----------|--------|------|----------|-----|',
                   rows,
                   '',
-                  'Add an `operation-map.json` entry and example code for each operation listed above.',
+                  'Add example coverage for each operation listed above, as described below.',
                   '',
                   '### How to resolve (coding agents: follow this exactly)',
                   '',
                   '1. **Read `AGENTS.md` in this repo before writing any code** and follow it strictly. Also read `.github/prompts/add-missing-examples.prompt.md` if present — it documents the example conventions in detail.',
                   `2. **Never hand-edit generated code** (${sdk.generated}). If the SDK does not yet expose an operation, regenerate from the spec by running the repo pipeline ${sdk.pipeline}, and commit the regenerated output in a separate commit from hand-written changes (see AGENTS.md for the two-commit rule).`,
-                  '3. For each operation: add a region-tagged example in `examples/`, copying the exact structure of an existing example in the matching domain file, and add an `examples/operation-map.json` entry referencing it. **When an ergonomic helper method exists for the operation, point the entry at the helper** (e.g. a file-path deploy helper), not the raw generated method — users should see the best developer experience by default.',
+                  '3. ' + (sdk.examples || 'For each operation: add a region-tagged example in `examples/`, copying the exact structure of an existing example in the matching domain file, and add an `examples/operation-map.json` entry referencing it. **When an ergonomic helper method exists for the operation, point the entry at the helper** (e.g. a file-path deploy helper), not the raw generated method — users should see the best developer experience by default.'),
                   '4. **Commit messages must pass commitlint** (Conventional Commits): an allowed type (`feat`, `chore`, `docs`, ...), lower-case imperative subject, 5-100 characters. Do not use `fix:` for anything that is not a user-facing bug fix, and never add `BREAKING CHANGE:` markers - both trigger releases.',
                   `5. Before opening the PR, run ${sdk.verify} locally and make sure it passes end to end — it regenerates the SDK, type-checks the examples, and runs the repo's build, coverage, and test checks.`,
                   '6. **Regenerating pulls the latest upstream spec**, so the build may surface changes unrelated to your example — new required fields, renamed types, or a stale API baseline. Resolving that drift (for example refreshing a public-API baseline) is expected and belongs in the same PR: a small example change can legitimately require a baseline or test update.',

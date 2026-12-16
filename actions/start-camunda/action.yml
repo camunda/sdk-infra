@@ -77,7 +77,18 @@ runs:
       working-directory: ${{ steps.resolve.outputs.dir }}
       run: |
         echo "Starting Camunda (${{ inputs.stack }} stack)..."
-        docker compose -f ${{ steps.resolve.outputs.file }} up -d
+        # Image pulls from the registry fail transiently (connection reset, 5xx).
+        # `up -d` is idempotent and reuses layers already pulled, so retrying is safe.
+        attempt=1
+        until docker compose -f ${{ steps.resolve.outputs.file }} up -d; do
+          if [ "$attempt" -ge 3 ]; then
+            echo "::error::docker compose up failed after $attempt attempts"
+            exit 1
+          fi
+          echo "::warning::docker compose up failed (attempt $attempt/3); retrying in 15s"
+          attempt=$((attempt+1))
+          sleep 15
+        done
 
     - name: Wait for services healthy
       shell: bash

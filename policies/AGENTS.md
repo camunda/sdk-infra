@@ -63,7 +63,7 @@ Naming convention for the second commit:
 chore(gen): regenerate for <short summary of generator change>
 ```
 
-Backports to `stable/N` regenerate on the target branch (`sdk-backport.yml`, configured by each repo's `.github/backport.yml`): the cherry-picked generated files are replaced by the target's own output in a separate `chore(gen): regenerate for backport of #N` commit. Do not hand-edit generated files on a backport PR; if the regeneration fails because the change depends on spec the target branch lacks, the change cannot be backported as-is.
+Backports to `stable/N` regenerate on the target branch (`sdk-backport.yml`, configured by each repo's `.github/backport.yml`): the cherry-picked generated files are replaced by the target's own output in a separate `chore(gen): regenerate for backport of #N` commit. Mechanical edits to hand-written code that every backport needs (Go's module-path major version) belong in the repo's `post-cherry-pick` command, not in hand fixes. Do not hand-edit generated files on a backport PR; if the regeneration fails because the change depends on spec the target branch lacks, the change cannot be backported as-is.
 
 ## Bug fix process (red/green refactor)
 
@@ -108,6 +108,15 @@ Code blocks in `README.md` are **injected from compilable example files** — do
 
 When an ergonomic helper method exists for a generated operation, the `operation-map.json` entry **must** point to the helper — not to the raw generated method. Users should see the best developer experience by default.
 
+## Hand-written surfaces derive from generated request types
+
+Ergonomic surfaces that end in a spec operation must not copy the operation's request fields by hand. A hand-picked subset silently drops fields, and nothing notices when the spec adds one. (An audit found exactly this in most SDKs: job-failure exceptions and actions without `variables`, fail paths that drop back-off, a legacy `job.fail` that drops variables.)
+
+- An ergonomic surface that ends in a spec operation (an exception or action a handler throws or returns, a `job.*` helper, a convenience method) **must carry the operation's generated request type**, or a generated options type derived from it, rather than hand-picked fields. The runtime injects only what it owns (for example `jobLeaseToken`).
+- Where the language makes that impractical, the surface **must have a spec-driven test** that populates every request-body property from the spec and asserts that the outgoing request carries all of them, so a new spec field fails the test until the surface handles it.
+- A transport that cannot carry a property (for example a streaming protocol) **must reject it loudly** (an error naming the property), never drop it silently.
+- Register each new hand-written surface in the surface manifest of the conformance harness (https://github.com/camunda/camunda-sdk-conformance-test).
+
 ## Opening issues
 
 Issues feed the SDK defect metrics (https://camunda.github.io/sdk-quality-metrics/): where defects are caught, what escapes to users, and how long defects live. In the browser, use the issue forms. Over the API (`gh issue create`, REST, MCP), either set the labels directly or put these lines in the issue body; the `sdk-issue-labels.yml` workflow turns them into labels:
@@ -138,6 +147,25 @@ Choosing `Found-by`, the quality layer that caught the bug:
 | `user` | A user, a Camunda colleague using the SDK, a support ticket or Slack. Use it even when you file the issue for them |
 
 `Affects`: `main` is the next release (alpha); `stable` is a released `stable/N` line.
+
+## Public-API compatibility on stable branches
+
+A `stable/N` line must not break customer code built against a published `N.x` release. The
+`API compatibility` check (shared workflow `camunda/sdk-infra/.github/workflows/sdk-api-compat.yml`)
+enforces this on every PR to `stable/**`, comparing the PR with its base branch, and again in the
+release workflow against the last published `N.x` release.
+
+- **What counts as a break**: any change to the public API that can stop existing customer code
+  from compiling or type-checking — removing or renaming a public type, member, function or
+  parameter; changing a signature or type incompatibly; adding a required parameter or abstract
+  member. The language tool decides the details. Additions are not breaks.
+- **The label**: if a break is intended (e.g. a bug fix that must change the API), apply
+  `api-break-approved` to the PR. The check still lists the breaks but passes. Otherwise make
+  the change backward compatible.
+- A `stable/N` with no `N.x` release yet has nothing to protect and passes.
+- **Run it locally**: run the repo's compare tool as `<compare> <old-dir> <new-dir>` against a
+  checkout of the base branch (exit `1` = breaks), or run the shared policy script with
+  `API_COMPAT_MODE=release API_COMPAT_MAJOR=<N> API_COMPAT_COMPARE=<compare> bash node_modules/@camunda8/sdk-infra/scripts/api-compat.sh`.
 
 ## Pre-push checklist
 

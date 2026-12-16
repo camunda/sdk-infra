@@ -46,8 +46,11 @@ on:
   workflow_call:
     inputs:
       language:
-        description: 'SDK language: js, python, csharp, go, rust, or java.'
-        required: true
+        description: >-
+          SDK language: js, python, csharp, go, rust, or java. Defaults to
+          `language` in the repo's .github/sdk-agent.yml.
+        required: false
+        default: ''
         type: string
       issue-number:
         description: 'Number of the coverage issue to implement.'
@@ -58,7 +61,10 @@ on:
           Newline-separated commands that define "verified" for this repo. The
           verify step runs exactly these and the agent prompt is handed exactly
           these, so the gate and the agent's understanding of it cannot drift.
-        required: true
+          Defaults to the repo's .github/sdk-agent.yml: its spec-refresh-commands
+          followed by its verify-commands.
+        required: false
+        default: ''
         type: string
       verify-artifacts:
         description: >-
@@ -135,8 +141,6 @@ jobs:
       group: agent-example-coverage-${{ github.repository }}-${{ inputs.issue-number }}
       cancel-in-progress: false
     env:
-      VERIFY_COMMANDS: ${{ inputs.verify-commands }}
-      VERIFY_ARTIFACTS: ${{ inputs.verify-artifacts }}
       EXTRA_INSTRUCTIONS: ${{ inputs.extra-instructions }}
       ISSUE_NUMBER: ${{ inputs.issue-number }}
       BASE: ${{ github.event.repository.default_branch }}
@@ -171,10 +175,32 @@ jobs:
           echo '/.sdk-infra/' >> .git/info/exclude
           echo "SDK_INFRA=${GITHUB_WORKSPACE}/.sdk-infra" >> "$GITHUB_ENV"
 
+      # Read before the agent runs, and from the default branch, never from the working
+      # tree: the commands are executed, and they are the gate the agent's work is
+      # checked against, so the agent must not be able to change them.
+      - name: Resolve the agent settings
+        id: settings
+        env:
+          INPUT_LANGUAGE: ${{ inputs.language }}
+          INPUT_VERIFY_COMMANDS: ${{ inputs.verify-commands }}
+          INPUT_VERIFY_ARTIFACTS: ${{ inputs.verify-artifacts }}
+        run: |
+          set -euo pipefail
+          ref="origin/${BASE}"
+          # A missing ref must fail here, not read as "no config file".
+          git rev-parse --verify --quiet "${ref}^{commit}" > /dev/null \
+            || { echo "::error::Cannot read .github/sdk-agent.yml: ${ref} is not a commit here."; exit 1; }
+          cfg="${RUNNER_TEMP}/sdk-agent.json"
+          : > "$cfg"
+          if git cat-file -e "${ref}:.github/sdk-agent.yml" 2>/dev/null; then
+            git show "${ref}:.github/sdk-agent.yml" | yq -o=json '.' > "$cfg"
+          fi
+          node "${SDK_INFRA}/scripts/agent-config.mjs" resolve --config "$cfg" --spec-refresh
+
       - name: Set up the toolchain
         uses: ./.sdk-infra/actions/setup-sdk-toolchain
         with:
-          language: ${{ inputs.language }}
+          language: ${{ steps.settings.outputs.language }}
 
       - name: Install Copilot CLI
         env:
@@ -316,11 +342,15 @@ jobs:
              - if the operation accepts a filter, set at least one meaningful filter
                field rather than passing an empty request object;
              - if the operation is paginated, set a page limit;
-             - if the operation is eventually consistent, use the SDK's consistency
-               option the way the neighbouring examples do;
              - do something with the result — iterate the items, read a field — rather
                than only showing that the call returns.
              Match the depth of the surrounding examples in the same file.
+             An example must also finish normally on a valid response. A search or list
+             can legitimately return no items, for instance history that was never
+             recorded or a filter nothing matches, so never wait or poll until it is
+             non-empty: no consistency wait whose default predicate rejects an empty
+             page, no retry loop on zero items. Reserve the SDK's consistency option
+             for reads of something the example itself just created.
           3. Never hand-edit generated code. If the SDK does not expose an operation
              yet, regenerate from the spec using the pipeline documented in AGENTS.md
              and commit the regenerated output in its own commit, separate from the
@@ -329,6 +359,14 @@ jobs:
              (feat, chore, docs, ...), lower-case imperative subject, 5-100 characters.
              Do not use `fix:` for anything that is not a user-facing bug fix, and never
              add a `BREAKING CHANGE:` marker — both trigger a release.
+             Write a message with a body via `git commit -F <file>` or one `-m` per
+             paragraph. Never put `\n` inside a `-m` string: git stores it literally,
+             joining the body and footer into one line that fails the check.
+             Check your commits with
+             `bash .sdk-infra/.github/scripts/lint-commit-messages.sh origin/main HEAD`
+             (substituting the default branch if it is not `main`) and reword any that
+             fail before you finish. The workflow runs the same check and opens no PR
+             if it fails.
           5. Stay inside the example surface: examples/, examples/operation-map.json, the
              docs this repo requires for a new operation, and regenerated SDK output. Do
              NOT modify generator sources (hooks/, scripts/, the generator project). If
@@ -392,6 +430,13 @@ jobs:
             exit 0
           fi
           echo "has-commits=true" >> "$GITHUB_OUTPUT"
+
+      # Here, while the commits are unpublished, is the last point a bad message can
+      # be fixed by rewording. Once pushed, the follow-up workflow only fast-forwards
+      # the branch, so a message the PR's commitlint rejects needs a human.
+      - name: Lint the agent's commit messages
+        if: steps.agent.outputs.has-commits == 'true'
+        run: bash "${SDK_INFRA}/.github/scripts/lint-commit-messages.sh" "origin/${BASE}" HEAD
 
       - name: Verify
         if: steps.agent.outputs.has-commits == 'true'

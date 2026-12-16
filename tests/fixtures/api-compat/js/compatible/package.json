@@ -1,0 +1,5 @@
+{
+  "name": "api-compat-fixture",
+  "version": "1.1.0",
+  "types": "./index.d.ts"
+}

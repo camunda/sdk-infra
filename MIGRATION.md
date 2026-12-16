@@ -2,6 +2,24 @@
 
 How to adopt sdk-infra in an existing SDK repo. Each step is independent — adopt incrementally.
 
+The examples use `@v1` for readability. The org requires actions to be pinned to a
+full commit SHA, so pin each `camunda/sdk-infra` ref to the commit `v1` points to
+(`@<sha> # v1`), and add this as the **last** `packageRules` entry in the repo's
+Renovate config, so Renovate follows `v1` by commit on every base branch instead of
+pinning an old 1.x release:
+
+```json
+{
+  "matchManagers": ["github-actions"],
+  "matchPackageNames": ["camunda/sdk-infra"],
+  "extractVersion": "^(?<version>v1)$",
+  "versioning": "loose",
+  "pinDigests": true,
+  "enabled": true,
+  "automerge": true
+}
+```
+
 ## Phase 1: Reusable workflows (CI dedup)
 
 ### 1.1 Spec bundling
@@ -65,6 +83,8 @@ commitlint:
   uses: camunda/sdk-infra/.github/workflows/sdk-commitlint.yml@v1
 ```
 
+`sdk-commitlint.yml`, `sdk-bundle-spec.yml` and `actions/setup-sdk-toolchain` default to Node 24 (npm 11), so they install from lock files written by Renovate. Pass `node-version` to use another version.
+
 ### 1.3 Spec ref guard
 
 **Before** (duplicated bash in each CI):
@@ -84,6 +104,68 @@ guard:
     ack: ${{ vars.SPEC_REF_OVERRIDE_ACK }}
     expires: ${{ vars.SPEC_REF_OVERRIDE_EXPIRES }}
 ```
+
+### 1.4 Security gate
+
+Blocks publishing while the release ref has open security alerts. Add a job to
+the release workflow and list it in the publish job's `needs`:
+
+```yaml
+security-gate:
+  permissions:
+    contents: read
+    security-events: read
+    id-token: write   # Vault login in the gate's read-only collect job
+  uses: camunda/sdk-infra/.github/workflows/sdk-security-gate.yml@v1
+  with:
+    # Rollout: start with `mode: report`, triage the existing alerts, then
+    # remove it (the default is `enforce`).
+    mode: report
+    override-reason: ${{ vars.SECURITY_GATE_OVERRIDE_REASON }}
+    override-expires: ${{ vars.SECURITY_GATE_OVERRIDE_EXPIRES }}
+  secrets:
+    VAULT_ADDR: ${{ secrets.VAULT_ADDR }}
+    VAULT_JWT_PATH: ${{ secrets.VAULT_JWT_PATH }}
+    VAULT_JWT_ROLE: ${{ secrets.VAULT_JWT_ROLE }}
+    VAULT_JWT_AUDIENCE: ${{ secrets.VAULT_JWT_AUDIENCE }}
+
+publish:
+  needs: [security-gate, build]
+  # Only needed if the job uses !cancelled()/always(): a failed or skipped
+  # gate must still block.
+  if: ${{ !cancelled() && needs.security-gate.result == 'success' && needs.build.result == 'success' }}
+```
+
+Per-trigger notes:
+
+- **Tag- or release-triggered publish** (Rust, `hub-public-api-client`): code
+  scanning does not analyse tags, so pass the branch the tag was cut from, e.g.
+  `ref: refs/heads/main`. `sha` defaults to the tagged commit.
+- **`stable/*` branches**: Dependabot alerts only describe the default branch,
+  so that check is skipped there with a warning. Code scanning and secret
+  scanning still apply.
+
+Inputs worth knowing:
+
+| Input | Default | Meaning |
+|---|---|---|
+| `severity-threshold` | `high` | Block on alerts at or above `low`/`medium`/`high`/`critical`. Secret scanning alerts always block. Code scanning alerts without a security severity (quality rules) never block. |
+| `dependabot-scopes` | `runtime` | Dependency scopes whose Dependabot alerts can block: `runtime`, `development` or both. Development-scope alerts (build and release tooling, such as the `tar` bundled inside npm) are listed and warned about but do not block. An alert with no scope counts as runtime. |
+| `alert-types` | `code-scanning,dependabot,secret-scanning` | Use `code-scanning` until the `camunda-sdk-automation` App has read on Dependabot and secret scanning alerts. |
+| `on-missing-code-scanning` | `fail` | `fail`, `warn` or `pass` when the ref has no code scanning analyses. |
+| `code-scanning-wait-minutes` | `20` | Wait for the published commit's analysis (cap 45). On a timeout the gate warns and checks the branch's latest completed analysis instead. A failed analysis blocks. If the branch's alerts describe another commit, an ancestor whose scan finished late is used with a warning, and a newer push to the same branch marks the run superseded (output `superseded: 'true'`, code scanning not counted); anything else blocks. `0` reads the latest analysis without waiting and only warns. |
+| `mode` | `enforce` | `report` turns findings and gate errors into warnings. Infrastructure errors (Vault, the App token, the GitHub API) only warn in either mode: the affected alert type is reported as not checked. |
+
+**Hotfix override.** Normally you fix the alert, or dismiss it in the Security
+tab if it is a false positive or an accepted risk. To publish anyway, set two
+repo variables:
+
+- `SECURITY_GATE_OVERRIDE_REASON`: why, shown in the run summary.
+- `SECURITY_GATE_OVERRIDE_EXPIRES`: `YYYY-MM-DD`, at most 30 days ahead.
+
+While the override is valid, the gate passes and reports what it would have
+blocked. Delete both variables after the release. An expired or malformed
+override is ignored with a warning.
 
 ## Phase 2: Composite actions (Docker, snippets, coverage)
 
@@ -243,11 +325,26 @@ https://raw.githubusercontent.com/camunda/sdk-infra/refs/heads/main/policies/AGE
      issue_comment:
        types: [created]
    permissions: {}
-   concurrency:
-     group: backport-${{ github.event.pull_request.number || github.event.issue.number }}
-     cancel-in-progress: false
    jobs:
      backport:
+       # The same gate as sdk-backport.yml's own, here so that concurrency (below) only
+       # admits backport events: at workflow level, an unrelated comment or label would
+       # replace a pending backport run in the group, and the requested target be lost.
+       if: >-
+         (
+           github.event_name != 'issue_comment' &&
+           github.event.pull_request.merged &&
+           (github.event.action == 'closed' || startsWith(github.event.label.name, 'backport '))
+         ) || (
+           github.event_name == 'issue_comment' &&
+           github.event.issue.pull_request &&
+           github.event.comment.user.id != 290741040 &&
+           contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
+           startsWith(github.event.comment.body, '/backport')
+         )
+       concurrency:
+         group: backport-${{ github.event.pull_request.number || github.event.issue.number }}
+         cancel-in-progress: false
        permissions:
          contents: read
          id-token: write        # Vault JWT for the App key
@@ -268,7 +365,10 @@ https://raw.githubusercontent.com/camunda/sdk-infra/refs/heads/main/policies/AGE
      - client
      - pb
      - facade_generated.go
-   regenerate: ./scripts/generate.sh   # must regenerate from the committed spec, not refetch it
+   # Must regenerate from the committed spec, not refetch it. Compile the tests too,
+   # so a backport that breaks only test files fails here rather than in CI.
+   regenerate: ./scripts/generate.sh && go vet ./...
+   # post-cherry-pick:          # optional: adapt hand-written code to the target branch (below)
    # do-not-backport:           # optional, e.g. C# stable/9 whose generator diverged
    #   - paths: [generator/**]
    #     from: [main]
@@ -285,6 +385,8 @@ https://raw.githubusercontent.com/camunda/sdk-infra/refs/heads/main/policies/AGE
          with: { distribution: temurin, java-version: '21' }
    ```
 
+
+   If backports need a mechanical edit to hand-written code on every stable line (Go: the module path's major version), add a `post-cherry-pick` command; see the README's backport section for the Go one.
 
 2. Commit `.github/backport.yml` (and `codegen-setup`) to **every live `stable/N`** as well as `main`: they are read from the target branch. Check that `regenerate` works offline from the committed spec on each line.
 3. Create a `backport stable/N` label for each live line.
