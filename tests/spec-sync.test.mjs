@@ -544,4 +544,18 @@ esac
     assert.match(output, /would be the base branch itself/);
     assert.equal(c.git(c.work, 'ls-remote', 'origin', 'refs/heads/main').split('\t')[0], main);
   });
+
+  it('plan rejects a sync branch that is itself a configured base', () => {
+    const plan = step('plan', 'Choose the branches to sync');
+    const run = (branches, daily = '') => spawnSync('bash', ['-c', plan], {
+      encoding: 'utf8',
+      env: { ...process.env, PATH: `${path.join(tmp, 'bin')}:${process.env.PATH}`, GH_STUB_LOG: path.join(tmp, 'plan.log'),
+        GH_STUB_REMOTE: '/nonexistent', EVENT: 'workflow_dispatch', BRANCHES: branches, DAILY: daily, DAILY_HOUR: '3', ONLY: '',
+        PREFIX: 'spec-sync/', GITHUB_OUTPUT: path.join(tmp, 'plan.out'), GITHUB_REPOSITORY: 'o/r' },
+    });
+    const bad = run('main', 'spec-sync/main');
+    assert.equal(bad.status, 1, bad.stdout + bad.stderr);
+    assert.match(bad.stdout, /is itself a configured base branch/);
+    assert.equal(run('main', 'stable/10').status, 0);
+  });
 });

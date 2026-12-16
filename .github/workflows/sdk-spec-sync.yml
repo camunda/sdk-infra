@@ -154,6 +154,15 @@ jobs:
           esac
           list() { tr -s ' \t\r' '\n' <<< "$1" | sed '/^$/d'; }
           configured="$( { list "$BRANCHES"; list "$DAILY"; } | sort -u)"
+          # Nor may a sync branch be another configured base (main and spec-sync/main both
+          # listed): checked against every configured branch, not just this run's.
+          while read -r b; do
+            [ -n "$b" ] || continue
+            if grep -qxF -- "${PREFIX}${b}" <<< "$configured"; then
+              echo "::error::The sync branch for '${b}' is '${PREFIX}${b}', which is itself a configured base branch."
+              exit 1
+            fi
+          done <<< "$configured"
           if [ -n "${ONLY// /}" ]; then
             grep -qxF -- "$ONLY" <<< "$configured" \
               || { echo "::error::'${ONLY}' is not in branches or daily-branches."; exit 1; }
@@ -501,7 +510,8 @@ jobs:
             summary_body="$(jq -r '.body // ""' "${RUNNER_TEMP}/class.json")"
             # Backstop for the classifier: only a breaking classification may carry a
             # release footer, since the body becomes the squash commit's message.
-            if [ "$kind" != "breaking" ] && grep -qE '^BREAKING[ -]CHANGE' <<< "$summary_body"; then
+            # Matches notes as conventional-commits-parser does: any case, after spaces, | or *.
+            if [ "$kind" != "breaking" ] && grep -qiE '^[[:space:]|*]*BREAKING[ -]CHANGE[:[:space:]]' <<< "$summary_body"; then
               echo "::error::${base}: the ${kind} PR body contains a breaking-change footer; not publishing it."
               return 1
             fi
