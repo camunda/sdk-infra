@@ -144,8 +144,14 @@ jobs:
           DAILY: ${{ inputs.daily-branches }}
           DAILY_HOUR: ${{ inputs.daily-hour-utc }}
           ONLY: ${{ inputs.branch }}
+          PREFIX: ${{ inputs.branch-prefix }}
         run: |
           set -euo pipefail
+          # The sync branch must differ from every base it targets, or publish would push
+          # generated changes straight to the release branch instead of opening a PR.
+          case "$PREFIX" in
+            ''|*[[:space:]]*) echo "::error::branch-prefix must be non-empty and contain no spaces."; exit 1 ;;
+          esac
           list() { tr -s ' \t\r' '\n' <<< "$1" | sed '/^$/d'; }
           configured="$( { list "$BRANCHES"; list "$DAILY"; } | sort -u)"
           if [ -n "${ONLY// /}" ]; then
@@ -553,6 +559,11 @@ jobs:
             status=$(jq -r .status "${dir}/status.json")
             reason=$(jq -r .reason "${dir}/status.json")
             branch="${PREFIX}${base}"
+            # Checked here too: this job holds the token that could write to the base.
+            if [ -z "$PREFIX" ] || [ "$branch" = "$base" ]; then
+              echo "::error::${base}: the sync branch would be the base branch itself; refusing to publish."
+              return 1
+            fi
             case "$status" in
               unchanged)
                 if [ -n "$(jq -r '.open // ""' "${dir}/status.json")" ]; then reconcile_one "$base" "$branch"; return; fi
