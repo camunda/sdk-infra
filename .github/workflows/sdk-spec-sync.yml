@@ -493,6 +493,12 @@ jobs:
             # The body is the squash commit's body, so it is plain text and carries the
             # breaking-change footer when there is one.
             summary_body="$(jq -r '.body // ""' "${RUNNER_TEMP}/class.json")"
+            # Backstop for the classifier: only a breaking classification may carry a
+            # release footer, since the body becomes the squash commit's message.
+            if [ "$kind" != "breaking" ] && grep -qE '^BREAKING[ -]CHANGE' <<< "$summary_body"; then
+              echo "::error::${base}: the ${kind} PR body contains a breaking-change footer; not publishing it."
+              return 1
+            fi
             body="$(printf '%s\n\n%s\n' "$summary_body" "Synced from upstream by the Spec sync workflow (${RUN_URL}).")"
 
             if [ -z "$pr" ]; then
