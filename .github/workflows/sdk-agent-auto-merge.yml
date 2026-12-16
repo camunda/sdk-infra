@@ -84,8 +84,9 @@ on:
           matches the PR's base applies, e.g. `stable/*: chore fix` and
           `main: chore fix feat`. The type is read from the PR title, which becomes the
           squash commit and decides the release. A base no rule matches is unrestricted;
-          empty disables the check. A breaking change (`!` in the title or a
-          breaking-change footer in the body) is never merged unattended either way.
+          empty disables the check. A breaking change (`!` in the title, which releases a
+          major) is never merged unattended either way; neither is a PR whose description
+          carries a breaking-change footer, which python-semantic-release still reads.
           Requires merge-method `squash`: with any other method no PR qualifies, and one
           already queued is withdrawn.
         required: false
@@ -248,7 +249,9 @@ jobs:
               printf 'it is queued to merge with `%s`, not `%s`' "${queued_method,,}" "$MERGE_METHOD"
               return
             fi
-            # Matches notes as conventional-commits-parser does: any case, after spaces, | or *.
+            # The shared release config ignores this footer, but python-semantic-release still
+            # reads it. Matched as conventional-commits-parser would: any case, after spaces,
+            # | or *.
             if grep -qiE '^[[:space:]|*]*BREAKING[ -]CHANGE[:[:space:]]' <<< "$body"; then
               printf 'its description carries a breaking-change footer'
               return
@@ -408,11 +411,12 @@ jobs:
               if [ "$queued" = "true" ]; then
                 echo "Already queued for auto-merge."
               else
-                # A squash message is set explicitly to the title and description just
-                # checked, rather than left to the repo's default.
+                # The squash headline is set explicitly to the title just checked. The body
+                # is left to the repo's default (the commits' messages), so the free-text
+                # description never becomes part of the commit.
                 message=()
                 if [ "$MERGE_METHOD" = "squash" ]; then
-                  message=(--subject "$(jq -r .title /tmp/pr.json)" --body "$(jq -r .body /tmp/pr.json)")
+                  message=(--subject "$(jq -r .title /tmp/pr.json)")
                 fi
                 # shellcheck disable=SC2086  # merge_flags is a deliberate word list
                 # Pinned to the head commit judged above: if the branch has moved since (a

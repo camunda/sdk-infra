@@ -1,18 +1,22 @@
-# Reusable workflow: Detect breaking change commits in a PR.
+# Reusable workflow: Detect breaking changes in a PR.
 #
-# Scans all PR commits for BREAKING CHANGE markers that would trigger
-# a major version bump via semantic-release. These markers are often
-# added by AI agents for intra-branch corrections and should be
-# removed before merging.
-#
-# Detected patterns (matching the angular preset used by semantic-release):
-#   - `BREAKING CHANGE:` in the commit body/footer
-#
-# Note: The hyphenated form `BREAKING-CHANGE:` and bang notation (`feat!:`)
-# are NOT detected because the shared release config uses the angular preset,
-# which only recognizes `BREAKING CHANGE` (with a space).
+# Fails PR CI when the PR would release a new major version, so a major is always a
+# decision a person made. Breaking changes are marked with `!` in a commit header
+# (`feat!:`, `feat(gen)!:`), the only marker the shared release config reads, so the
+# guard checks:
+#   - the PR title, which becomes the squash commit's header;
+#   - every PR commit header, which a merge or rebase keeps;
+#   - every PR commit body for a `BREAKING CHANGE:` footer. The shared release config
+#     ignores it, but python-semantic-release still reads it, and agents add it for
+#     corrections within a branch.
+# The `breaking-change-approved` label approves the PR; it is read live, so adding it
+# and re-running passes. So that editing the title or adding the label re-runs the
+# guard, callers list those events in their `pull_request` types.
 #
 # Usage:
+#   on:
+#     pull_request:
+#       types: [opened, synchronize, reopened, edited, labeled, unlabeled]
 #   jobs:
 #     breaking-change-guard:
 #       if: github.event_name == 'pull_request'
@@ -49,87 +53,47 @@ jobs:
         if: steps.bypass.outputs.skip != 'true'
         with:
           fetch-depth: 0
+          persist-credentials: false
 
-      - name: Setup Node.js
-        if: steps.bypass.outputs.skip != 'true'
-        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
-        with:
-          node-version: '22'
-
-      - name: Install conventional-commits-parser
-        if: steps.bypass.outputs.skip != 'true'
-        run: npm install --no-save conventional-commits-parser@5
-
-      - name: Check for breaking change commits
+      - name: Check for breaking change markers
         if: steps.bypass.outputs.skip != 'true'
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          TITLE: ${{ github.event.pull_request.title }}
         run: |
-          commits=$(git rev-list "$BASE_SHA".."$HEAD_SHA") || {
-            echo "::error::Failed to enumerate commits in range $BASE_SHA..$HEAD_SHA"
+          set -euo pipefail
+          # `type!:` or `type(scope)!:`, as the release config's breakingHeaderPattern reads it.
+          bang='^[[:alnum:]]+(\([^)]*\))?!:'
+          # A footer as conventional-commits-parser matches notes: any case, after spaces, | or *.
+          footer='^[[:space:]|*]*BREAKING[ -]CHANGE[:[:space:]]'
+
+          commits=$(git rev-list "${BASE_SHA}..${HEAD_SHA}") || {
+            echo "::error::Failed to enumerate commits in range ${BASE_SHA}..${HEAD_SHA}"
             exit 1
           }
 
-          if [ -z "$commits" ]; then
-            echo "No commits found in range."
-            exit 0
+          found=0
+          if grep -qE "$bang" <<< "$TITLE"; then
+            echo "::error::The PR title '${TITLE}' marks a breaking change, so its squash commit releases a new major version."
+            found=1
           fi
+          for sha in $commits; do
+            message=$(git log -1 --format=%B "$sha")
+            subject=$(head -n1 <<< "$message")
+            if grep -qE "$bang" <<< "$subject"; then
+              echo "::error::Commit ${sha} marks a breaking change in its header: ${subject}"
+              found=1
+            fi
+            if tail -n +2 <<< "$message" | grep -qiE "$footer"; then
+              echo "::error::Commit ${sha} has a BREAKING CHANGE footer (python-semantic-release reads it as a major): ${subject}"
+              found=1
+            fi
+          done
 
-          echo "Scanning commits from $BASE_SHA to $HEAD_SHA for breaking change markers..."
-          echo ""
-
-          # Use the same parser that semantic-release uses to detect breaking changes.
-          node --input-type=module << 'SCRIPT'
-          import { execSync } from "node:child_process";
-          import parser from "conventional-commits-parser";
-
-          const baseSha = process.env.BASE_SHA;
-          const headSha = process.env.HEAD_SHA;
-
-          const shas = execSync(`git rev-list ${baseSha}..${headSha}`, { encoding: "utf8" })
-            .trim()
-            .split("\n")
-            .filter(Boolean);
-
-          const offenders = [];
-
-          for (const sha of shas) {
-            const rawMessage = execSync(`git log -1 --format=%B ${sha}`, { encoding: "utf8" });
-            const parsed = parser.sync(rawMessage, { noteKeywords: ["BREAKING CHANGE"] });
-            const subject = rawMessage.split("\n")[0].trim();
-
-            // Check for BREAKING CHANGE notes (the angular preset only
-            // recognizes "BREAKING CHANGE" with a space, not the hyphenated form).
-            if (parsed.notes && parsed.notes.length > 0) {
-              const breakingNotes = parsed.notes.filter(
-                (n) => n.title === "BREAKING CHANGE"
-              );
-              if (breakingNotes.length > 0) {
-                offenders.push({ sha, subject, reasons: ["body/footer contains BREAKING CHANGE note"] });
-              }
-            }
-          }
-
-          if (offenders.length > 0) {
-            for (const { sha, subject, reasons } of offenders) {
-              console.log(`::error::Commit ${sha} will trigger a major version bump`);
-              console.log(`  Subject: ${subject}`);
-              for (const reason of reasons) {
-                console.log(`  - ${reason}`);
-              }
-              console.log("");
-            }
-            console.log("");
-            console.log("::error::This PR contains commits with breaking change markers that will trigger a major version bump.");
-            console.log("");
-            console.log("If the breaking change is intentional, add the 'breaking-change-approved' label to this PR.");
-            console.log("Otherwise, rewrite the commit history to remove the markers before merging.");
-            console.log("");
-            console.log("Common fix: use 'git rebase -i' to edit the offending commit(s) and remove");
-            console.log("'BREAKING CHANGE:' from the body/footer.");
-            process.exit(1);
-          }
-
-          console.log("No breaking change markers found.");
-          SCRIPT
+          if [ "$found" -ne 0 ]; then
+            echo ""
+            echo "::error::This PR would release a new major version. If that is intended, add the 'breaking-change-approved' label and re-run. Otherwise drop the '!' from the title or commit headers (git rebase -i to reword), and any BREAKING CHANGE footers."
+            exit 1
+          fi
+          echo "No breaking change markers found."

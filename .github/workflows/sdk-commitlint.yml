@@ -4,29 +4,22 @@
 # Uses the shared commitlint config from this repo by default,
 # or the calling repo's own config if present.
 #
-# A second job checks the PR title and description, which become the squash commit
-# when the repo squashes with "Pull request title and description" (the setting the
-# spec-sync workflow needs). That commit is what semantic-release reads, and nothing
-# else lints it:
+# A second job checks the PR title, which becomes the squash commit's header when the
+# repo squashes with "Default to pull request title" (the setting the spec-sync workflow
+# needs). That header is what semantic-release reads, and nothing else lints it:
 #   - the title must pass commitlint, as a commit header would;
-#   - the description must not contain a CI-skip directive, which would skip CI and
-#     the release on the base branch;
-#   - a breaking-change footer in the description, which would cut a major release,
-#     needs the `breaking-change-approved` label (read live, as the breaking-change
-#     guard reads it).
-# So that editing the title or description, or adding the label, re-runs the check,
-# callers should list those events:
+#   - it must not contain a CI-skip directive, which would skip CI and the release on
+#     the base branch.
+# A `!` in it (a major release) is the breaking-change guard's to approve. So that
+# editing the title re-runs the check, callers list `edited`:
 #
 # Usage:
 #   on:
 #     pull_request:
-#       types: [opened, synchronize, reopened, edited, labeled, unlabeled]
+#       types: [opened, synchronize, reopened, edited]
 #   jobs:
 #     commitlint:
 #       if: github.event_name == 'pull_request'
-#       permissions:
-#         contents: read
-#         pull-requests: read
 #       uses: camunda/sdk-infra/.github/workflows/sdk-commitlint.yml@v1
 
 name: Commitlint
@@ -71,13 +64,12 @@ jobs:
             --to ${{ github.event.pull_request.head.sha }} \
             --verbose
 
-  pr-message:
-    name: PR title and description
+  pr-title:
+    name: PR title
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
-      pull-requests: read   # the approval label, read live
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -96,37 +88,17 @@ jobs:
             npm install --no-save @commitlint/cli @commitlint/config-conventional
           fi
 
-      # The title is the squash commit's header. Only header rules apply: the
-      # description is markdown, which the body rules were never meant for.
       - name: Lint the PR title
         env:
           TITLE: ${{ github.event.pull_request.title }}
         run: printf '%s\n' "$TITLE" | npx commitlint --verbose
 
-      - name: Check the PR description
+      - name: Check the PR title for CI-skip directives
         env:
-          GH_TOKEN: ${{ github.token }}
           TITLE: ${{ github.event.pull_request.title }}
-          BODY: ${{ github.event.pull_request.body }}
-          PR: ${{ github.event.pull_request.number }}
         run: |
-          set -euo pipefail
-          failed=0
-          message="$(printf '%s\n\n%s\n' "$TITLE" "$BODY")"
           # GitHub skips push workflows for a commit message containing any of these.
-          if grep -qiE '\[[[:space:]]*(skip[[:space:]]+ci|ci[[:space:]]+skip|no[[:space:]]+ci|skip[[:space:]]+actions|actions[[:space:]]+skip)[[:space:]]*\]|^skip-checks[[:space:]]*:' <<< "$message"; then
-            echo "::error::The PR title or description contains a CI-skip directive. Squashed onto the base branch it would skip CI and the release; remove it."
-            failed=1
+          if grep -qiE '\[[[:space:]]*(skip[[:space:]]+ci|ci[[:space:]]+skip|no[[:space:]]+ci|skip[[:space:]]+actions|actions[[:space:]]+skip)[[:space:]]*\]' <<< "$TITLE"; then
+            echo "::error::The PR title contains a CI-skip directive. As the squash commit's header on the base branch it would skip CI and the release; remove it."
+            exit 1
           fi
-          # Matches notes as conventional-commits-parser does: any case, after spaces, | or *.
-          if grep -qiE '^[[:space:]|*]*BREAKING[ -]CHANGE[:[:space:]]' <<< "$BODY"; then
-            labels="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${PR}/labels" --jq '.[].name')"
-            if grep -qxF 'breaking-change-approved' <<< "$labels"; then
-              echo "::notice::The description carries a breaking-change footer, approved with the breaking-change-approved label."
-            else
-              echo "::error::The PR description carries a breaking-change footer, so its squash commit would release a new major version. Remove it, or add the breaking-change-approved label if the break is intended."
-              failed=1
-            fi
-          fi
-          exit "$failed"
-
