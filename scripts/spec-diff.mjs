@@ -122,6 +122,12 @@ function refsIn(value, out = new Set()) {
       if (k === '$ref' && typeof v === 'string') out.add(v);
       else refsIn(v, out);
     }
+    // A discriminator's mapping names the variants a value may be, by ref or by name.
+    if (isObj(value.discriminator) && isObj(value.discriminator.mapping)) {
+      for (const t of Object.values(value.discriminator.mapping)) {
+        if (typeof t === 'string') out.add(t.startsWith('#/') ? t : `${SCHEMA_REF}${t}`);
+      }
+    }
   }
   return out;
 }
@@ -221,8 +227,22 @@ function constrainsBeyond(member, existing) {
   return ['oneOf', 'anyOf', 'not'].some((k) => isObj(member0) && k in member0);
 }
 
+// A reference to a whole component schema: that schema is compared on its own.
+const isComponentRef = (r) => typeof r === 'string' && r.startsWith(SCHEMA_REF) && !r.slice(SCHEMA_REF.length).includes('/');
+
 function compareSchema(a, b, where, add, dir, seen = new Set()) {
-  if (same(a, b)) return;
+  // The same reference text can resolve to a changed target when it points anywhere
+  // but a whole component schema (into a request body, a property, ...): compare targets.
+  if (isObj(a) && isObj(b) && a.$ref && a.$ref === b.$ref && !isComponentRef(a.$ref)) {
+    const ra = deref(specs.old, a);
+    const rb = deref(specs.new, b);
+    if (isObj(ra) && isObj(rb) && !ra.$ref && !rb.$ref && ![...seen].some(([x, y]) => x === ra && y === rb)) {
+      compareSchema(ra, rb, where, add, dir, new Set([...seen, [ra, rb]]));
+    }
+    return;
+  }
+  // Equal text is only an equal schema when every reference in it is compared elsewhere.
+  if (same(a, b) && ![...refsIn(a)].some((r) => !isComponentRef(r))) return;
   if (!isObj(a) || !isObj(b)) return add('fix', `${where}: changed`);
 
   // A different reference, or a switch between inline and $ref: compare what each side
@@ -251,9 +271,11 @@ function compareSchema(a, b, where, add, dir, seen = new Set()) {
     if (!(name in bProps)) add('breaking', `${where}: property \`${name}\` removed`);
     else compareSchema(aProps[name], bProps[name], `${where}.${name}`, add, dir, seen);
   }
+  const bRequired = declared(b).required;
   for (const name of Object.keys(bProps)) {
     if (!(name in aProps)) {
-      const required = bReq.has(name);
+      // Required here or through allOf: a mandatory field that gains a definition.
+      const required = bReq.has(name) || bRequired.has(name);
       add(required && dir !== RESPONSE_ONLY ? 'breaking' : 'feat', `${where}: ${required ? 'required' : 'optional'} property \`${name}\` added`);
     }
   }
@@ -307,9 +329,14 @@ function compareSchema(a, b, where, add, dir, seen = new Set()) {
       const existing = declared({ ...b, allOf: (b.allOf ?? []).filter((m) => !addedMembers.includes(m)) });
       // A new oneOf alternative can make a value match twice and so be rejected; overlap
       // cannot be ruled out in general, so for requests it counts as breaking.
+      // Introducing the first anyOf/oneOf is a new constraint too: breaking for requests
+      // when an alternative rejects something the schema accepted.
+      const first = (a[key] ?? []).length === 0;
       const constrains = dir !== RESPONSE_ONLY && (
         (key === 'allOf' && addedMembers.some((m) => constrainsBeyond(m, existing)))
-        || (key === 'oneOf' && (a.oneOf ?? []).length > 0));
+        || (key === 'oneOf' && !first)
+        || ((key === 'oneOf' || key === 'anyOf') && first
+          && addedMembers.some((m) => constrainsBeyond(m, declared({ ...b, [key]: [] })))));
       add(constrains ? 'breaking' : 'feat', `${where}: ${addedMembers.length} ${key} member(s) added`);
     }
     if (aLeft.length > paired) add('breaking', `${where}: ${aLeft.length - paired} ${key} member(s) removed`);
