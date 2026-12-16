@@ -623,6 +623,9 @@ jobs:
               describe_pr "$base" "$branch" "$sha" "$pr" || return 1
               withdraw_auto_merge "$pr" || return 1
               git push -q --force-with-lease="refs/heads/${branch}:${lease}" "$REMOTE" "${sha}:refs/heads/${branch}" || return 1
+              # Again after the push: an auto-merge pass could have queued the old head
+              # with its old message between the withdrawal and the push.
+              withdraw_auto_merge "$pr" || return 1
             else
               git push -q --force-with-lease="refs/heads/${branch}:${lease}" "$REMOTE" "${sha}:refs/heads/${branch}" || return 1
               describe_pr "$base" "$branch" "$sha" "$pr" || return 1

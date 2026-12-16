@@ -90,15 +90,25 @@ describe('auto-merge merge policy', { skip: !hasYq && 'yq is not installed' }, (
     // The check that reads the queued message, as written, with its pr.json input.
     const block = /^ {0,2}# A queued squash request carries[\s\S]*?^ {0,2}fi$/m.exec(run.replace(/^ {12}/gm, ''));
     assert.ok(block, 'stored-message check is in the workflow');
-    const check = (autoMergeRequest) => {
+    const check = (autoMergeRequest, policy = POLICY) => {
       const pr = JSON.stringify({ baseRefName: 'stable/10', title: 'chore(gen): sync', body: '', autoMergeRequest });
       return execFileSync('bash', ['-c', `${fn}\nf() {\n${block[0]}\n}\nprintf '%s' "$1" > /tmp/pr.json\nf`, 'x', pr], {
-        encoding: 'utf8', env: { ...process.env, MERGE_POLICY: POLICY, MERGE_METHOD: 'squash' },
+        encoding: 'utf8', env: { ...process.env, MERGE_POLICY: policy, MERGE_METHOD: 'squash' },
       });
     };
     assert.match(check({ mergeMethod: 'SQUASH', commitHeadline: 'feat(gen): sync', commitBody: '' }), /queued commit message .*`feat`/);
     assert.match(check({ mergeMethod: 'SQUASH', commitHeadline: 'chore(gen): sync', commitBody: 'BREAKING CHANGE: x' }), /breaking-change footer/);
     assert.equal(check({ mergeMethod: 'SQUASH', commitHeadline: 'chore(gen): sync', commitBody: '' }), '');
     assert.equal(check(null), '');
+    // Without a policy a breaking change is still never merged unattended.
+    assert.match(check({ mergeMethod: 'SQUASH', commitHeadline: 'chore: x', commitBody: 'BREAKING CHANGE: x' }, ''), /breaking-change footer/);
+  });
+
+  it('queues auto-merge pinned to the head commit it judged', () => {
+    const run = execFileSync('yq', ['-r', '.jobs.auto-merge.steps[] | select(.name == "Queue or withdraw each pull request") | .run',
+      path.join(ROOT, '.github/workflows/sdk-agent-auto-merge.yml')], { encoding: 'utf8' });
+    const queue = run.split('\n').findIndex((l) => /gh pr merge "\$pr" .*\$merge_flags/.test(l));
+    assert.ok(queue >= 0);
+    assert.match(run.split('\n').slice(queue, queue + 3).join('\n'), /--match-head-commit "\$\(jq -r \.headRefOid \/tmp\/pr\.json\)"/);
   });
 });
