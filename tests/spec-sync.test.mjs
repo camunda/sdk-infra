@@ -332,11 +332,16 @@ describe('sdk-spec-sync.yml publish step', { skip: !hasYq && 'yq is not installe
     mkdirSync(path.join(tmp, 'bin'));
     // Logs every call; `pr list` answers with $GH_STUB_PR, `pr create` with a PR URL.
     writeFileSync(path.join(tmp, 'bin', 'gh'), `#!/usr/bin/env bash
-echo "$*" >> "$GH_STUB_LOG"
+# One line per call, ending with the sync branch's head on the remote at that moment.
+printf '%s @%s\\n' "$(printf '%s' "$*" | tr '\\n' ' ')" "$(git --git-dir "$GH_STUB_REMOTE" rev-parse -q --verify refs/heads/spec-sync/main 2>/dev/null)" >> "$GH_STUB_LOG"
 case "$1 $2" in
   "pr list") printf '%s\\n' "\${GH_STUB_PR:-}" ;;
   "pr create") echo "https://github.com/o/r/pull/7" ;;
-  "pr view") printf '%s\\n' "\${GH_STUB_VIEW:-}" ;;
+  "pr view")
+    # Applies --jq like gh does; a filter the stubbed JSON cannot satisfy prints nothing.
+    filter=""; prev=""; for a in "$@"; do [ "$prev" = "--jq" ] && filter="$a"; prev="$a"; done
+    if [ -n "$filter" ]; then printf '%s' "\${GH_STUB_VIEW:-{\}}" | jq -r "$filter" 2>/dev/null || true
+    else printf '%s\\n' "\${GH_STUB_VIEW:-}"; fi ;;
 esac
 `, { mode: 0o755 });
   });
@@ -395,7 +400,7 @@ esac
       env: {
         ...process.env,
         PATH: `${path.join(tmp, 'bin')}:${process.env.PATH}`,
-        GH_STUB_LOG: log, GH_STUB_PR: pr, GH_STUB_VIEW: view, GH_TOKEN: 'tok', APP_TOKEN: 'tok',
+        GH_STUB_LOG: log, GH_STUB_PR: pr, GH_STUB_VIEW: view, GH_STUB_REMOTE: c.remote, GH_TOKEN: 'tok', APP_TOKEN: 'tok',
         GITHUB_REPOSITORY: 'o/r', GITHUB_REPOSITORY_OWNER: 'o', GITHUB_STEP_SUMMARY: path.join(c.dir, 'summary.md'),
         RUNNER_TEMP: c.dir, BASES: '["main"]', PREFIX: 'spec-sync/', SPEC_PATH: 'external-spec/bundled/rest-api.bundle.json',
         HOLD_LABEL: 'agent-hold', RUN_URL: 'https://example.invalid/run',
@@ -506,5 +511,27 @@ esac
     assert.equal(res.status, 0, output);
     assert.doesNotMatch(gh, /agent-hold|BREAKING/);
     assert.match(gh, /^pr create .*--title chore\(gen\): sync upstream spec/m);
+  });
+
+  it('retitles, labels and dequeues an auto-merging PR before pushing a breaking update to it', () => {
+    const c = setup();
+    const main = c.git(c.work, 'rev-parse', 'origin/main');
+    c.git(c.work, 'checkout', '-q', '-B', 'base2', main);
+    writeFileSync(path.join(c.work, 'external-spec/bundled/rest-api.bundle.json'), SPEC({ '/widgets': OP }));
+    c.git(c.work, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qam', 'base has widgets');
+    c.git(c.work, 'push', '-q', 'origin', 'HEAD:main');
+    const base = c.git(c.work, 'rev-parse', 'HEAD');
+    const prHead = result(c, { from: base, files: { 'src/gen/a.ts': '2' } });
+    c.git(c.work, 'push', '-q', 'origin', `${prHead}:refs/heads/spec-sync/main`);
+    const sha = result(c, { from: prHead, files: { 'external-spec/bundled/rest-api.bundle.json': SPEC({}) }, lease: prHead });
+    const view = JSON.stringify({ title: 'chore(gen): sync upstream spec', body: 'x', autoMergeRequest: { enabledAt: 'now' } });
+    const { res, gh, remoteHead, output } = publish(c, { pr: '7', view });
+    assert.equal(res.status, 0, output);
+    assert.equal(remoteHead, sha);
+    const at = (re) => { const l = gh.split('\n').find((x) => re.test(x)); assert.ok(l, `${re} in\n${gh}`); return l.split(' @')[1]; };
+    // All three happen while the branch still holds the old head.
+    assert.equal(at(/^pr edit 7 .*--title feat\(gen\)/), prHead);
+    assert.equal(at(/^pr edit 7 --repo o\/r --add-label agent-hold/), prHead);
+    assert.equal(at(/^pr merge 7 .*--disable-auto/), prHead);
   });
 });

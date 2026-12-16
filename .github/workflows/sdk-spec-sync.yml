@@ -516,8 +516,21 @@ jobs:
               gh label create "$HOLD_LABEL" --repo "$GITHUB_REPOSITORY" --color B60205 \
                 --description "Never auto-merged" 2>/dev/null || true
               gh pr edit "$pr" --repo "$GITHUB_REPOSITORY" --add-label "$HOLD_LABEL" || return 1
+              # The label keeps the evaluator from queueing it again; this withdraws a
+              # request queued before the change turned breaking.
+              withdraw_auto_merge "$pr" || return 1
             fi
             DESCRIBED_PR=$pr DESCRIBED_KIND=$kind DESCRIBED_TITLE=$title
+          }
+
+          # Disables GitHub auto-merge on PR $1 if it is queued. GitHub keeps a request
+          # across pushes, so new content must not inherit an approval given to the old.
+          withdraw_auto_merge() {
+            local queued
+            queued="$(gh pr view "$1" --repo "$GITHUB_REPOSITORY" --json autoMergeRequest \
+              --jq 'if .autoMergeRequest then "true" else "false" end')" || return 1
+            [ "$queued" = "true" ] || return 0
+            gh pr merge "$1" --repo "$GITHUB_REPOSITORY" --disable-auto || return 1
           }
 
           # An unchanged branch whose PR is open: bring the title and hold label in line
@@ -581,9 +594,18 @@ jobs:
             node .sdk-infra/scripts/spec-sync.mjs verify --config "${RUNNER_TEMP}/config.json" \
               --base "origin/${base}" --start "$start" --sha "$sha" || return 1
 
-            git push -q --force-with-lease="refs/heads/${branch}:${lease}" "$REMOTE" "${sha}:refs/heads/${branch}" || return 1
-
-            describe_pr "$base" "$branch" "$sha" "$pr" || return 1
+            # An open PR is described for the new commits and taken out of the auto-merge
+            # queue before they are pushed. A pass of sdk-agent-auto-merge.yml in between
+            # then sees the new title (and, for a breaking change, the hold label), so it can
+            # only re-queue the PR for content its policy allows.
+            if [ -n "$pr" ]; then
+              describe_pr "$base" "$branch" "$sha" "$pr" || return 1
+              withdraw_auto_merge "$pr" || return 1
+              git push -q --force-with-lease="refs/heads/${branch}:${lease}" "$REMOTE" "${sha}:refs/heads/${branch}" || return 1
+            else
+              git push -q --force-with-lease="refs/heads/${branch}:${lease}" "$REMOTE" "${sha}:refs/heads/${branch}" || return 1
+              describe_pr "$base" "$branch" "$sha" "$pr" || return 1
+            fi
             pr="$DESCRIBED_PR"
             # New upstream changes are new work for the follow-up agent: reset its budget.
             if git log --format=%s "${start}..${sha}" | grep -qx 'chore(gen): sync upstream spec'; then
