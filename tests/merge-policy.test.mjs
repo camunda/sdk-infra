@@ -120,14 +120,19 @@ describe('auto-merge merge policy', { skip: !hasYq && 'yq is not installed' }, (
   it('withdraws a PR whose commit messages contain a CI-skip directive', () => {
     const run = execFileSync('yq', ['-r', '.jobs.auto-merge.steps[] | select(.name == "Queue or withdraw each pull request") | .run',
       path.join(ROOT, '.github/workflows/sdk-agent-auto-merge.yml')], { encoding: 'utf8' });
-    const block = /^ *# The squash body is the commits' messages[\s\S]*?footer'\n *return\n *fi$/m.exec(run);
+    const block = /^ *# The squash body is the commits' messages[\s\S]*?keeps it' "\$MERGE_METHOD"\n *return\n *fi$/m.exec(run);
     assert.ok(block, 'commit-message check is in the workflow');
-    const check = (commits) => execFileSync('bash', ['-c', `f() {\n${block[0]}\n}\nprintf '%s' "$1" > /tmp/pr.json\nf`, 'x', JSON.stringify({ commits })], { encoding: 'utf8' });
+    const check = (commits, method = 'squash') => execFileSync('bash', ['-c', `f() {\n${block[0]}\n}\nprintf '%s' "$1" > /tmp/pr.json\nf`, 'x', JSON.stringify({ commits })], { encoding: 'utf8', env: { ...process.env, MERGE_METHOD: method } });
     assert.match(check([{ messageHeadline: 'wip', messageBody: 'later [skip ci]' }]), /CI-skip directive/);
     for (const t of ['skip-checks:true', 'skip-checks: true']) {
       assert.match(check([{ messageHeadline: 'fix: x', messageBody: `body\n\n\n${t}` }]), /CI-skip directive/, t);
     }
     assert.match(check([{ messageHeadline: 'fix: x', messageBody: 'body\n\nBREAKING CHANGE: y' }]), /breaking-change footer/);
     assert.equal(check([{ messageHeadline: 'fix: x', messageBody: '' }]), '');
+    // A merge or rebase keeps commit headers; a squash keeps only the checked title.
+    const bang = [{ messageHeadline: 'fix: a', messageBody: '' }, { messageHeadline: 'feat(api(v2))!: remove API', messageBody: '' }];
+    assert.match(check(bang, 'merge'), /commit header marks a breaking change, and merge-method `merge`/);
+    assert.match(check(bang, 'rebase'), /`rebase`/);
+    assert.equal(check(bang, 'squash'), '');
   });
 });
