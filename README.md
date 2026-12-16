@@ -52,7 +52,7 @@ To keep the committed spec current through a pull request instead (CI and releas
 build from the committed spec only), call `sdk-spec-sync.yml` from one scheduled workflow
 on `main`. Each base branch needs `spec-refresh-commands`/`spec-refresh-artifacts` in
 `.github/sdk-agent.yml` and `generated-paths`/`regenerate` in `.github/backport.yml`, and
-the repo's squash commits must take the PR title and description:
+the repo's squash commits must be headed by the PR title ("Default to pull request title"):
 
 ```yaml
 # .github/workflows/spec-sync.yml

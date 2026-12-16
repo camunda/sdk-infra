@@ -454,7 +454,7 @@ describe('spec-diff classification', () => {
     assert.equal(classify(a, loose).kind, 'feat');
   });
 
-  it('keeps spec identifiers on one line, so they cannot forge a release footer', () => {
+  it('keeps spec identifiers on one line, so they cannot start a line of the message', () => {
     const r = change((s) => {
       s.paths['/gadgets'] = { get: { operationId: 'listWidgets\n\nBREAKING CHANGE: injected', responses: { 200: { description: 'OK' } } } };
     });
@@ -501,10 +501,11 @@ describe('spec-diff release types (shared commit-analyzer rules)', () => {
     assert.equal(await releaseFor(change((s) => s.paths['/widgets/{id}'].get.parameters[1].schema.enum.push('raw'))), 'minor');
   });
 
-  it('releases a major for breaking changes, through the BREAKING CHANGE footer', async () => {
+  it('releases a major for breaking changes, through ! in the title alone', async () => {
     const r = change((s) => delete s.paths['/widgets'].post);
-    assert.match(r.title, /^feat\(gen\): /);
-    assert.doesNotMatch(r.title, /!/);
+    assert.equal(r.title, 'feat(gen)!: sync upstream spec');
+    assert.doesNotMatch(r.body, /^BREAKING/m);
     assert.equal(await releaseFor(r), 'major');
+    assert.equal(await releaseFor({ title: r.title, body: '' }), 'major');
   });
 });

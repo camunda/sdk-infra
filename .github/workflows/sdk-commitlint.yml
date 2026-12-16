@@ -4,7 +4,19 @@
 # Uses the shared commitlint config from this repo by default,
 # or the calling repo's own config if present.
 #
+# A second job checks the PR title, which becomes the squash commit's header when the
+# repo squashes with "Default to pull request title" (the setting the spec-sync workflow
+# needs). That header is what semantic-release reads, and nothing else lints it:
+#   - the title must pass commitlint, as a commit header would;
+#   - it must not contain a CI-skip directive, which would skip CI and the release on
+#     the base branch.
+# A `!` in it (a major release) is the breaking-change guard's to approve. So that
+# editing the title re-runs the check, callers list `edited`:
+#
 # Usage:
+#   on:
+#     pull_request:
+#       types: [opened, synchronize, reopened, edited]
 #   jobs:
 #     commitlint:
 #       if: github.event_name == 'pull_request'
@@ -51,3 +63,64 @@ jobs:
             --from ${{ github.event.pull_request.base.sha }} \
             --to ${{ github.event.pull_request.head.sha }} \
             --verbose
+
+  pr-title:
+    name: PR title
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: ${{ inputs.node-version }}
+
+      - name: Install commitlint
+        run: |
+          if [ -f package.json ] && grep -q commitlint package.json; then
+            npm ci
+          else
+            npm install --no-save @commitlint/cli @commitlint/config-conventional
+          fi
+
+      - name: Lint the PR title
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: printf '%s\n' "$TITLE" | npx commitlint --verbose
+
+      - name: Check the PR title for CI-skip directives
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          # GitHub skips push workflows for a commit message containing any of these.
+          if grep -qiE '\[[[:space:]]*(skip[[:space:]]+ci|ci[[:space:]]+skip|no[[:space:]]+ci|skip[[:space:]]+actions|actions[[:space:]]+skip)[[:space:]]*\]' <<< "$TITLE"; then
+            echo "::error::The PR title contains a CI-skip directive. As the squash commit's header on the base branch it would skip CI and the release; remove it."
+            exit 1
+          fi
+
+      # The squash commit's body is the PR's commit messages, so a directive in any of
+      # them, even one a later commit superseded, would skip CI and the release too. That
+      # includes a skip-checks trailer, which GitHub honours at the end of the message.
+      - name: Check the PR's commits for CI-skip directives
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          found=0
+          for sha in $(git rev-list "${BASE_SHA}..${HEAD_SHA}"); do
+            if git log -1 --format=%B "$sha" | grep -iE '\[[[:space:]]*(skip[[:space:]]+ci|ci[[:space:]]+skip|no[[:space:]]+ci|skip[[:space:]]+actions|actions[[:space:]]+skip)[[:space:]]*\]|^[[:space:]]*skip-checks[[:space:]]*:' >/dev/null; then
+              echo "::error::Commit ${sha} contains a CI-skip directive: $(git log -1 --format=%s "$sha")"
+              found=1
+            fi
+          done
+          if [ "$found" -ne 0 ]; then
+            echo "::error::Squashed onto the base branch these would skip CI and the release. Reword the commits (git rebase -i) to remove them."
+            exit 1
+          fi

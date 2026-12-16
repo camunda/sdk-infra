@@ -492,7 +492,7 @@ esac
     c.git(c.work, 'push', '-q', 'origin', 'HEAD:main');
     c.git(c.pub, 'fetch', '-q', 'origin');
     unchangedWithOpenPr(c, SPEC({}));
-    const { res, gh, output } = publish(c, { pr: '7', view: JSON.stringify({ title: 'feat(gen): sync upstream spec', body: 'Breaking:\n- GET /widgets: operation removed\n\nBREAKING CHANGE: the upstream spec removes or narrows 1 part(s) of the API, listed above.\n\nSynced' }) });
+    const { res, gh, output } = publish(c, { pr: '7', view: JSON.stringify({ title: 'feat(gen)!: sync upstream spec', body: 'Breaking:\n- GET /widgets: operation removed\n\nSynced' }) });
     assert.equal(res.status, 0, output);
     assert.doesNotMatch(gh, /--title/);
     assert.match(gh, /--add-label agent-hold/);
