@@ -420,6 +420,40 @@ describe('spec-diff classification', () => {
     assert.equal(classify(a, en).kind, 'breaking');
   });
 
+  // Fifth review round on camunda/sdk-infra#163.
+  it('counts discriminator mapping targets as reached by the request', () => {
+    const a = spec();
+    a.components.schemas.Base = { type: 'object', properties: { kind: { type: 'string' } }, discriminator: { propertyName: 'kind', mapping: { v: '#/components/schemas/Variant' } } };
+    a.components.schemas.Variant = { allOf: [{ $ref: '#/components/schemas/Base' }, { properties: { name: { type: 'string' } } }] };
+    a.components.schemas.WidgetRequest.properties.base = { $ref: '#/components/schemas/Base' };
+    const b = structuredClone(a); b.components.schemas.Variant.allOf[1].required = ['name'];
+    assert.equal(classify(a, b).kind, 'breaking');
+  });
+
+  it('compares the target of an unchanged reference into a request body', () => {
+    const a = spec();
+    a.components.requestBodies = { Shared: { content: { 'application/json': { schema: { type: 'string' } } } } };
+    a.components.schemas.WidgetRequest.properties.shared = { $ref: '#/components/requestBodies/Shared/content/application~1json/schema' };
+    const b = structuredClone(a); b.components.requestBodies.Shared.content['application/json'].schema.type = 'integer';
+    assert.equal(classify(a, b).kind, 'breaking');
+  });
+
+  it('calls defining a property that allOf already required breaking for requests', () => {
+    const a = spec();
+    a.components.schemas.WidgetRequest = { type: 'object', allOf: [{ required: ['name'] }] };
+    const b = structuredClone(a); b.components.schemas.WidgetRequest.properties = { name: { type: 'string' } };
+    assert.equal(classify(a, b).kind, 'breaking');
+  });
+
+  it('calls introducing an anyOf that requires a field breaking for requests', () => {
+    const a = spec();
+    a.components.schemas.WidgetRequest.properties.id = { type: 'string' };
+    const req = structuredClone(a); req.components.schemas.WidgetRequest.anyOf = [{ required: ['id'] }];
+    const loose = structuredClone(a); loose.components.schemas.WidgetRequest.anyOf = [{ properties: { note: {} } }];
+    assert.equal(classify(a, req).kind, 'breaking');
+    assert.equal(classify(a, loose).kind, 'feat');
+  });
+
   it('lets the most severe finding decide', () => {
     const r = change((s) => {
       s.paths['/gadgets'] = { get: { operationId: 'listGadgets', responses: { 200: { description: 'OK' } } } };
