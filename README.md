@@ -353,6 +353,9 @@ python3 scripts/sync-readme-snippets.py --lang csharp --readme ../my-sdk/README.
 
 # Check example coverage
 python3 scripts/check-example-coverage.py --spec ../my-sdk/external-spec/bundled/rest-api.bundle.json --map ../my-sdk/examples/operation-map.json
+
+# Classify a spec change as none/chore/fix/feat/breaking, with the commit title and body it releases under
+node scripts/spec-diff.mjs --old old/rest-api.bundle.json --new new/rest-api.bundle.json
 ```
 
 ## Versioning
