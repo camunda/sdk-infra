@@ -311,6 +311,19 @@ jobs:
               printf '%s' "$policy"
               return
             fi
+            # A queued squash request carries its own commit message, which is what lands.
+            # Judge that message too, so one queued with another headline or body cannot
+            # merge what the PR's title and description would not allow.
+            if [ -n "${MERGE_POLICY//[[:space:]]/}" ] && jq -e '.autoMergeRequest' /tmp/pr.json >/dev/null; then
+              policy="$(policy_reason "$(jq -r .baseRefName /tmp/pr.json)" \
+                "$(jq -r '.autoMergeRequest.commitHeadline // ""' /tmp/pr.json)" \
+                "$(jq -r '.autoMergeRequest.commitBody // ""' /tmp/pr.json)" \
+                "$(jq -r '.autoMergeRequest.mergeMethod // ""' /tmp/pr.json)")"
+              if [ -n "$policy" ]; then
+                printf 'its queued commit message is not allowed: %s' "$policy"
+                return
+              fi
+            fi
 
             if [ -n "${ALLOWED_PATHS//[[:space:]]/}" ]; then
               unexpected=""
@@ -394,8 +407,14 @@ jobs:
               if [ "$queued" = "true" ]; then
                 echo "Already queued for auto-merge."
               else
+                # A squash message is set explicitly to the title and description just
+                # checked, rather than left to the repo's default.
+                message=()
+                if [ "$MERGE_METHOD" = "squash" ]; then
+                  message=(--subject "$(jq -r .title /tmp/pr.json)" --body "$(jq -r .body /tmp/pr.json)")
+                fi
                 # shellcheck disable=SC2086  # merge_flags is a deliberate word list
-                if gh pr merge "$pr" --repo "$GH_REPO" $merge_flags; then
+                if gh pr merge "$pr" --repo "$GH_REPO" $merge_flags "${message[@]}"; then
                   echo "Queued for auto-merge."
                   gh pr comment "$pr" --repo "$GH_REPO" --body \
                     "🤖 All auto-merge gates passed — review comments resolved, no changes requested, the diff stays within the allowed paths, and the title's change type may merge unattended into this branch. Queued for auto-merge; GitHub will merge this once the required checks are green.

@@ -83,4 +83,22 @@ describe('auto-merge merge policy', { skip: !hasYq && 'yq is not installed' }, (
   it('does not read prose mentioning breaking changes as a footer', () => {
     assert.equal(reason({ base: 'main', title: 'fix: x', body: 'No BREAKING CHANGE: here, just prose.' }), '');
   });
+
+  it('judges the commit message a squash request was queued with', () => {
+    const run = execFileSync('yq', ['-r', '.jobs.auto-merge.steps[] | select(.name == "Queue or withdraw each pull request") | .run',
+      path.join(ROOT, '.github/workflows/sdk-agent-auto-merge.yml')], { encoding: 'utf8' });
+    // The check that reads the queued message, as written, with its pr.json input.
+    const block = /^ {0,2}# A queued squash request carries[\s\S]*?^ {0,2}fi$/m.exec(run.replace(/^ {12}/gm, ''));
+    assert.ok(block, 'stored-message check is in the workflow');
+    const check = (autoMergeRequest) => {
+      const pr = JSON.stringify({ baseRefName: 'stable/10', title: 'chore(gen): sync', body: '', autoMergeRequest });
+      return execFileSync('bash', ['-c', `${fn}\nf() {\n${block[0]}\n}\nprintf '%s' "$1" > /tmp/pr.json\nf`, 'x', pr], {
+        encoding: 'utf8', env: { ...process.env, MERGE_POLICY: POLICY, MERGE_METHOD: 'squash' },
+      });
+    };
+    assert.match(check({ mergeMethod: 'SQUASH', commitHeadline: 'feat(gen): sync', commitBody: '' }), /queued commit message .*`feat`/);
+    assert.match(check({ mergeMethod: 'SQUASH', commitHeadline: 'chore(gen): sync', commitBody: 'BREAKING CHANGE: x' }), /breaking-change footer/);
+    assert.equal(check({ mergeMethod: 'SQUASH', commitHeadline: 'chore(gen): sync', commitBody: '' }), '');
+    assert.equal(check(null), '');
+  });
 });
