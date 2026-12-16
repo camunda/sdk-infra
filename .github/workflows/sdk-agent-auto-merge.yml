@@ -289,7 +289,7 @@ jobs:
             pr="$1"
 
             gh pr view "$pr" --repo "$GH_REPO" \
-              --json author,autoMergeRequest,labels,files,title,body,baseRefName,headRefOid > /tmp/pr.json
+              --json author,autoMergeRequest,labels,files,title,body,baseRefName,headRefOid,commits > /tmp/pr.json
 
             # The branch prefix is not identity — anyone with push access can create
             # one — so the PR must actually have been opened by an App. Checking the
@@ -327,6 +327,14 @@ jobs:
                 printf 'its queued commit message is not allowed: %s' "$policy"
                 return
               fi
+            fi
+
+            # The squash body is the commits' messages: a CI-skip directive in any of them
+            # would skip CI and the release on the base branch.
+            if jq -r '.commits[] | "\(.messageHeadline)\n\(.messageBody)"' /tmp/pr.json \
+                | grep -iE '\[[[:space:]]*(skip[[:space:]]+ci|ci[[:space:]]+skip|no[[:space:]]+ci|skip[[:space:]]+actions|actions[[:space:]]+skip)[[:space:]]*\]' >/dev/null; then
+              printf 'a commit message contains a CI-skip directive'
+              return
             fi
 
             if [ -n "${ALLOWED_PATHS//[[:space:]]/}" ]; then

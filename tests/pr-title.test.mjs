@@ -4,6 +4,8 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -26,5 +28,27 @@ describe('sdk-commitlint.yml PR title', { skip: !hasYq && 'yq is not installed' 
       assert.equal(r.status, 1, title);
       assert.match(r.stdout, /CI-skip directive/);
     }
+  });
+
+  it("rejects a CI-skip directive in any of the PR's commits", () => {
+    const commits = execFileSync('yq', ['-r', ".jobs.pr-title.steps[] | select(.name == \"Check the PR's commits for CI-skip directives\") | .run",
+      path.join(ROOT, '.github/workflows/sdk-commitlint.yml')], { encoding: 'utf8' });
+    const run = (messages) => {
+      const dir = mkdtempSync(path.join(tmpdir(), 'pr-commits-'));
+      const git = (...a) => execFileSync('git', a, { cwd: dir, encoding: 'utf8' }).trim();
+      git('init', '-q', '-b', 'main');
+      const commit = (m) => { writeFileSync(path.join(dir, 'f'), `${Math.random()}`); git('add', '-A'); git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', m); return git('rev-parse', 'HEAD'); };
+      const base = commit('chore: init');
+      let head = base;
+      for (const m of messages) head = commit(m);
+      const res = spawnSync('bash', ['-c', commits], { cwd: dir, encoding: 'utf8', env: { ...process.env, BASE_SHA: base, HEAD_SHA: head } });
+      rmSync(dir, { recursive: true, force: true });
+      return res;
+    };
+    assert.equal(run(['fix: a', 'fix: b']).status, 0);
+    const bad = run(['wip [skip ci]', 'fix: b']);
+    assert.equal(bad.status, 1);
+    assert.match(bad.stdout, /CI-skip directive/);
+    assert.equal(run(['fix: a\n\nbody [CI Skip]']).status, 1);
   });
 });

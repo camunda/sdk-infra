@@ -23,8 +23,10 @@ function guard({ title = 'fix: retry on 503', messages = ['fix: retry on 503'] }
   git('init', '-q', '-b', 'main');
   const commit = (msg) => {
     writeFileSync(path.join(dir, 'f'), `${Math.random()}`);
-    git('add', '-A');
-    git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', msg);
+    git('add', 'f');
+    // From a file: a long message is too big for one argument.
+    writeFileSync(path.join(dir, '.msg'), msg);
+    git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-F', '.msg');
     return git('rev-parse', 'HEAD');
   };
   const base = commit('chore: init');
@@ -63,5 +65,16 @@ describe('sdk-breaking-change-guard.yml', { skip: !hasYq && 'yq is not installed
       assert.equal(r.status, 1, footer);
       assert.match(r.out, /BREAKING CHANGE footer/);
     }
+  });
+
+  it('reads scopes the way the release parser does, nested parentheses included', () => {
+    const r = guard({ title: 'feat(api(v2))!: remove endpoint' });
+    assert.equal(r.status, 1, r.out);
+  });
+
+  it('still finds a footer at the top of a long body under pipefail', () => {
+    const body = Array.from({ length: 20000 }, (_, i) => `line ${i} ${'x'.repeat(60)}`).join('\n');
+    const r = guard({ messages: [`fix: x\n\nBREAKING CHANGE: y\n${body}`] });
+    assert.equal(r.status, 1, r.out.slice(0, 400));
   });
 });

@@ -111,4 +111,14 @@ describe('auto-merge merge policy', { skip: !hasYq && 'yq is not installed' }, (
     assert.ok(queue >= 0);
     assert.match(run.split('\n').slice(queue, queue + 3).join('\n'), /--match-head-commit "\$\(jq -r \.headRefOid \/tmp\/pr\.json\)"/);
   });
+
+  it('withdraws a PR whose commit messages contain a CI-skip directive', () => {
+    const run = execFileSync('yq', ['-r', '.jobs.auto-merge.steps[] | select(.name == "Queue or withdraw each pull request") | .run',
+      path.join(ROOT, '.github/workflows/sdk-agent-auto-merge.yml')], { encoding: 'utf8' });
+    const block = /^ *# The squash body is the commits' messages[\s\S]*?^ *fi$/m.exec(run);
+    assert.ok(block, 'commit-message check is in the workflow');
+    const check = (commits) => execFileSync('bash', ['-c', `f() {\n${block[0]}\n}\nprintf '%s' "$1" > /tmp/pr.json\nf`, 'x', JSON.stringify({ commits })], { encoding: 'utf8' });
+    assert.match(check([{ messageHeadline: 'wip', messageBody: 'later [skip ci]' }]), /CI-skip directive/);
+    assert.equal(check([{ messageHeadline: 'fix: x', messageBody: '' }]), '');
+  });
 });

@@ -63,8 +63,9 @@ jobs:
           TITLE: ${{ github.event.pull_request.title }}
         run: |
           set -euo pipefail
-          # `type!:` or `type(scope)!:`, as the release config's breakingHeaderPattern reads it.
-          bang='^[[:alnum:]]+(\([^)]*\))?!:'
+          # The release config's breakingHeaderPattern, /^(\w*)(?:\((.*)\))?!: (.*)$/, in ERE:
+          # any scope, nested parentheses included.
+          bang='^[[:alnum:]_]*(\(.*\))?!: '
           # A footer as conventional-commits-parser matches notes: any case, after spaces, | or *.
           footer='^[[:space:]|*]*BREAKING[ -]CHANGE[:[:space:]]'
 
@@ -85,7 +86,9 @@ jobs:
               echo "::error::Commit ${sha} marks a breaking change in its header: ${subject}"
               found=1
             fi
-            if tail -n +2 <<< "$message" | grep -qiE "$footer"; then
+            # Not grep -q: it exits at the first match, tail then dies of SIGPIPE, and under
+            # pipefail the pipeline reads as no match.
+            if tail -n +2 <<< "$message" | grep -iE "$footer" >/dev/null; then
               echo "::error::Commit ${sha} has a BREAKING CHANGE footer (python-semantic-release reads it as a major): ${subject}"
               found=1
             fi
