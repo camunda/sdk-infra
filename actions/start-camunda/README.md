@@ -43,15 +43,16 @@ by default) to `/etc/docker/daemon.json` and restarts the Docker daemon.
   a private config (it can hold proxy credentials) stays private.
 - **Linux runners only.** On other runners the step does nothing.
 - **Falls back rather than failing.** If the mirror cannot be configured (no
-  `jq`, no passwordless `sudo`, an unreadable, unwritable or invalid
+  `jq`, no passwordless `sudo`, Docker not run by systemd, an unreadable,
+  unwritable or invalid
   `daemon.json`, an input that is not a valid `http(s)` URL, or a config that
   `dockerd --validate` rejects), the action warns, leaves the daemon untouched
   and pulls from Docker Hub directly. It also skips the mirror when containers
-  are already running, such as a job's service containers, because restarting
-  the daemon would stop them. If Docker does not come back after the restart,
-  the previous config is restored and Docker restarted again. Only if that
-  also fails does the step fail, since the stack could not start without
-  Docker anyway.
+  are already running (or cannot be listed), such as a job's service
+  containers, because restarting the daemon would stop them. If Docker does
+  not come back after the restart, the previous config is restored and Docker
+  restarted again. The step fails only if Docker is still not running then,
+  since the stack could not start without it anyway.
 
 The configured mirrors are printed from `docker info` in the
 "Configure Docker Hub registry mirror" step.

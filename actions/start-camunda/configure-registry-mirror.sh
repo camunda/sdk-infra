@@ -6,7 +6,7 @@
 #
 # Every problem that stops the mirror being configured is a warning, not a
 # failure: the stack can still be pulled from Docker Hub directly. The one
-# exception is a daemon that will not come back even with its original
+# exception is a daemon that is not running even with its original
 # configuration restored, since nothing can start without Docker.
 #
 # Env:
@@ -40,7 +40,10 @@ sudo -n true 2> /dev/null || skip "passwordless sudo is not available"
 
 # Restarting the daemon stops every running container, such as a job's
 # service containers. Rather than take those down, do without the mirror.
-[ -z "$(docker ps -q)" ] || skip "Containers are already running, so Docker is not restarted to add the registry mirror"
+running="$(docker ps -q)" || skip "Cannot list running containers"
+[ -z "$running" ] || skip "Containers are already running, so Docker is not restarted to add the registry mirror"
+# The daemon is restarted through systemd, so it has to be managing it.
+sudo -n systemctl is-active --quiet docker || skip "Docker is not an active systemd service"
 
 existed=false
 current='{}'
@@ -101,7 +104,10 @@ if ! sudo -n systemctl restart docker; then
   else
     sudo -n rm -f "$daemon_json" || echo "::warning::Cannot remove $daemon_json"
   fi
-  sudo -n systemctl restart docker
+  if ! sudo -n systemctl restart docker && ! docker info > /dev/null 2>&1; then
+    echo "::error::Docker is not running after restoring its previous configuration"
+    exit 1
+  fi
   exit 0
 fi
 

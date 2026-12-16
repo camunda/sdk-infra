@@ -51,7 +51,8 @@ beforeEach(() => {
   // STUB_RESTART_FAILS restarts fail before one succeeds.
   stub(
     "systemctl",
-    `echo "$*" >> "${restartLog}"; [ "$(wc -l < "${restartLog}")" -gt "\${STUB_RESTART_FAILS:-0}" ]`,
+    `if [ "$1" = is-active ]; then [ -z "\${STUB_NOT_SYSTEMD:-}" ]; exit; fi
+echo "$*" >> "${restartLog}"; [ "$(wc -l < "${restartLog}")" -gt "\${STUB_RESTART_FAILS:-0}" ]`,
   );
   stub(
     "dockerd",
@@ -59,7 +60,10 @@ beforeEach(() => {
   );
   stub(
     "docker",
-    'if [ "$1" = ps ]; then printf "%s" "${STUB_RUNNING:-}"; else echo "docker $*"; fi',
+    `case "$1" in
+  ps) [ -z "\${STUB_PS_FAILS:-}" ] || exit 1; printf "%s" "\${STUB_RUNNING:-}" ;;
+  *) [ -z "\${STUB_DOCKER_DOWN:-}" ] || exit 1; echo "docker $*" ;;
+esac`,
   );
 });
 
@@ -127,6 +131,8 @@ describe("configure-registry-mirror.sh", () => {
     ["dockerd rejects the configuration", { STUB_INVALID: "1" }],
     ["passwordless sudo is unavailable", { STUB_NO_SUDO: "1" }],
     ["containers are already running", { STUB_RUNNING: "abc123\n" }],
+    ["running containers cannot be listed", { STUB_PS_FAILS: "1" }],
+    ["Docker is not managed by systemd", { STUB_NOT_SYSTEMD: "1" }],
   ]) {
     it(`leaves Docker alone when ${why}`, () => {
       const r = run(env);
@@ -165,9 +171,15 @@ describe("configure-registry-mirror.sh", () => {
     assert.ok(!existsSync(daemonJson));
   });
 
-  it("fails when Docker will not restart even with its previous configuration", () => {
+  it("continues when the rollback restart fails but Docker is running", () => {
     const r = run({ STUB_RESTART_FAILS: "2" });
+    assert.equal(r.status, 0, r.stderr);
+  });
+
+  it("fails when Docker is down even with its previous configuration", () => {
+    const r = run({ STUB_RESTART_FAILS: "2", STUB_DOCKER_DOWN: "1" });
     assert.notEqual(r.status, 0);
+    assert.match(r.stdout, /::error::Docker is not running/);
   });
 
   it("warns instead of failing on an invalid daemon.json", () => {
