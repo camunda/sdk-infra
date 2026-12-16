@@ -391,7 +391,7 @@ esac
     return sha;
   }
 
-  function publish(c, { pr = '', view = '' } = {}) {
+  function publish(c, { pr = '', view = '', prefix = 'spec-sync/' } = {}) {
     const log = path.join(c.dir, 'gh.log');
     writeFileSync(log, '');
     const res = spawnSync('bash', ['-c', publishScript], {
@@ -402,7 +402,7 @@ esac
         PATH: `${path.join(tmp, 'bin')}:${process.env.PATH}`,
         GH_STUB_LOG: log, GH_STUB_PR: pr, GH_STUB_VIEW: view, GH_STUB_REMOTE: c.remote, GH_TOKEN: 'tok', APP_TOKEN: 'tok',
         GITHUB_REPOSITORY: 'o/r', GITHUB_REPOSITORY_OWNER: 'o', GITHUB_STEP_SUMMARY: path.join(c.dir, 'summary.md'),
-        RUNNER_TEMP: c.dir, BASES: '["main"]', PREFIX: 'spec-sync/', SPEC_PATH: 'external-spec/bundled/rest-api.bundle.json',
+        RUNNER_TEMP: c.dir, BASES: '["main"]', PREFIX: prefix, SPEC_PATH: 'external-spec/bundled/rest-api.bundle.json',
         HOLD_LABEL: 'agent-hold', RUN_URL: 'https://example.invalid/run',
         GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: `url.${c.remote}.insteadOf`, GIT_CONFIG_VALUE_0: 'https://x-access-token:tok@github.com/o/r.git',
       },
@@ -533,5 +533,15 @@ esac
     assert.equal(at(/^pr edit 7 .*--title feat\(gen\)/), prHead);
     assert.equal(at(/^pr edit 7 --repo o\/r --add-label agent-hold/), prHead);
     assert.equal(at(/^pr merge 7 .*--disable-auto/), prHead);
+  });
+
+  it('refuses to publish when an empty branch prefix makes the sync branch the base', () => {
+    const c = setup();
+    const main = c.git(c.work, 'rev-parse', 'origin/main');
+    result(c, { from: main, files: { 'src/gen/a.ts': '2' }, lease: main });
+    const { res, output } = publish(c, { prefix: '' });
+    assert.equal(res.status, 1, output);
+    assert.match(output, /would be the base branch itself/);
+    assert.equal(c.git(c.work, 'ls-remote', 'origin', 'refs/heads/main').split('\t')[0], main);
   });
 });
