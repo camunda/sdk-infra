@@ -77,6 +77,13 @@ jobs:
         with:
           stack: ${{ matrix.stack }}
 
+      - name: Docker uses the default registry mirror
+        run: |
+          mirrors="$(docker info --format '{{json .RegistryConfig.Mirrors}}')"
+          echo "Registry mirrors: $mirrors"
+          # The daemon reports mirrors with a trailing slash.
+          jq -e 'any(.[]?; rtrimstr("/") == "https://mirror.gcr.io")' <<< "$mirrors"
+
       - name: Wait for every service to be healthy
         # start-camunda only polls Camunda; this also covers Elasticsearch and Connectors.
         working-directory: docker
