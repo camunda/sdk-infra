@@ -50,5 +50,7 @@ describe('sdk-commitlint.yml PR title', { skip: !hasYq && 'yq is not installed' 
     assert.equal(bad.status, 1);
     assert.match(bad.stdout, /CI-skip directive/);
     assert.equal(run(['fix: a\n\nbody [CI Skip]']).status, 1);
+    assert.equal(run(['fix: a\n\nbody\n\n\nskip-checks:true']).status, 1);
+    assert.equal(run(['fix: a\n\nbody\n\n\nskip-checks: true']).status, 1);
   });
 });

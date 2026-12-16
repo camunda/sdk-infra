@@ -56,6 +56,11 @@ describe('auto-merge merge policy', { skip: !hasYq && 'yq is not installed' }, (
     assert.equal(reason({ base: 'stable/10', title: 'feat: x', policy: '' }), '');
   });
 
+  it('reads breaking titles with the release parser\'s scope syntax', () => {
+    assert.match(reason({ base: 'main', title: 'feat(api(v2))!: remove endpoint', policy: '' }), /title marks a breaking change/);
+    assert.equal(reason({ base: 'stable/10', title: 'fix(api(v2)): keep endpoint' }), '');
+  });
+
   it('never merges a breaking change, whatever the policy', () => {
     assert.match(reason({ base: 'main', title: 'feat(gen)!: sync upstream spec' }), /title marks a breaking change/);
     const body = 'Breaking:\n- GET /x: operation removed\n\nBREAKING CHANGE: the upstream spec removes 1 part(s).';
@@ -115,10 +120,14 @@ describe('auto-merge merge policy', { skip: !hasYq && 'yq is not installed' }, (
   it('withdraws a PR whose commit messages contain a CI-skip directive', () => {
     const run = execFileSync('yq', ['-r', '.jobs.auto-merge.steps[] | select(.name == "Queue or withdraw each pull request") | .run',
       path.join(ROOT, '.github/workflows/sdk-agent-auto-merge.yml')], { encoding: 'utf8' });
-    const block = /^ *# The squash body is the commits' messages[\s\S]*?^ *fi$/m.exec(run);
+    const block = /^ *# The squash body is the commits' messages[\s\S]*?footer'\n *return\n *fi$/m.exec(run);
     assert.ok(block, 'commit-message check is in the workflow');
     const check = (commits) => execFileSync('bash', ['-c', `f() {\n${block[0]}\n}\nprintf '%s' "$1" > /tmp/pr.json\nf`, 'x', JSON.stringify({ commits })], { encoding: 'utf8' });
     assert.match(check([{ messageHeadline: 'wip', messageBody: 'later [skip ci]' }]), /CI-skip directive/);
+    for (const t of ['skip-checks:true', 'skip-checks: true']) {
+      assert.match(check([{ messageHeadline: 'fix: x', messageBody: `body\n\n\n${t}` }]), /CI-skip directive/, t);
+    }
+    assert.match(check([{ messageHeadline: 'fix: x', messageBody: 'body\n\nBREAKING CHANGE: y' }]), /breaking-change footer/);
     assert.equal(check([{ messageHeadline: 'fix: x', messageBody: '' }]), '');
   });
 });

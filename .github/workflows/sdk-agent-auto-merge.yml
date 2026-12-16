@@ -256,12 +256,14 @@ jobs:
               printf 'its description carries a breaking-change footer'
               return
             fi
-            if [[ "$title" =~ ^([a-z]+)(\([^\)]*\))?(!)?: ]]; then
+            # The release config's breakingHeaderPattern, /^(\w*)(?:\((.*)\))?!: (.*)$/, in
+            # ERE: any scope, nested parentheses included.
+            if [[ "$title" =~ ^[[:alnum:]_]*(\(.*\))?!:\  ]]; then
+              printf 'its title marks a breaking change'
+              return
+            fi
+            if [[ "$title" =~ ^([a-z]+)(\(.*\))?: ]]; then
               type="${BASH_REMATCH[1]}"
-              if [ -n "${BASH_REMATCH[3]}" ]; then
-                printf 'its title marks a breaking change'
-                return
-              fi
             else
               type=""
             fi
@@ -329,11 +331,18 @@ jobs:
               fi
             fi
 
-            # The squash body is the commits' messages: a CI-skip directive in any of them
-            # would skip CI and the release on the base branch.
-            if jq -r '.commits[] | "\(.messageHeadline)\n\(.messageBody)"' /tmp/pr.json \
-                | grep -iE '\[[[:space:]]*(skip[[:space:]]+ci|ci[[:space:]]+skip|no[[:space:]]+ci|skip[[:space:]]+actions|actions[[:space:]]+skip)[[:space:]]*\]' >/dev/null; then
+            # The squash body is the commits' messages: a CI-skip directive or skip-checks
+            # trailer in any of them would skip CI and the release on the base branch, and
+            # a breaking-change footer would release a major under python-semantic-release.
+            # Checked before queueing, since a later sweep may come too late.
+            jq -r '.commits[] | "\(.messageHeadline)\n\(.messageBody)"' /tmp/pr.json > /tmp/commit-messages.txt
+            if grep -iE '\[[[:space:]]*(skip[[:space:]]+ci|ci[[:space:]]+skip|no[[:space:]]+ci|skip[[:space:]]+actions|actions[[:space:]]+skip)[[:space:]]*\]|^[[:space:]]*skip-checks[[:space:]]*:' /tmp/commit-messages.txt >/dev/null; then
               printf 'a commit message contains a CI-skip directive'
+              return
+            fi
+            if jq -r '.commits[].messageBody' /tmp/pr.json \
+                | grep -iE '^[[:space:]|*]*BREAKING[ -]CHANGE[:[:space:]]' >/dev/null; then
+              printf 'a commit message carries a breaking-change footer'
               return
             fi
 
