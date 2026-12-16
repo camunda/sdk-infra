@@ -22,6 +22,32 @@ which captures the container logs and tears the stack down.
 | `max-attempts` | `60` | Health checks to make, 5 seconds apart. |
 | `docker-dir` | the bundled `docker/` | Directory holding `docker-compose.yaml` and `docker-compose-full.yaml`. |
 | `registry-mirror` | `https://mirror.gcr.io` | Docker Hub registry mirror for the Docker daemon. Empty disables it. |
+| `image-cache` | `ghcr.io/camunda/sdk-infra/docker-hub` | Registry holding GHCR copies of the stack's Docker Hub images. Empty disables it. |
+
+## GHCR image copy
+
+Pulls from `mirror.gcr.io` still depend on Google's cache having the image,
+and it serves moving tags such as `8.11-SNAPSHOT` poorly. So the action first
+tries a copy on GitHub's own registry:
+
+1. [`mirror-docker-images.yml`](../../.github/workflows/mirror-docker-images.yml)
+   runs hourly in sdk-infra. It reads `docker/` on `main` and `stable/*` of
+   each SDK repo, lists the `camunda/*` Docker Hub images the compose files
+   use (resolving `.env` and `${VAR:-default}`), and copies any whose digest
+   on Docker Hub has changed to `ghcr.io/camunda/sdk-infra/docker-hub/<image>:<tag>`.
+2. Before `docker compose up`, this action lists the stack's images with
+   `docker compose config --images`, pulls each Docker Hub image from
+   `image-cache`, and tags it with its Docker Hub name. Compose only pulls
+   images it does not already have, so it uses those as they are.
+
+The SDKs' compose files need no change. Anything not in the copy (a tag
+added since the last refresh, an image outside `camunda/*`, or everything
+while the packages are still private) is pulled by compose as before, through
+the registry mirror. A Docker Hub outage only stops the refresh, not CI.
+
+A moving tag can be up to an hour (plus however long a failing refresh lasts)
+behind Docker Hub. Set `image-cache: ''` if a job must test the very newest
+`SNAPSHOT` build.
 
 ## Docker Hub registry mirror
 
@@ -57,10 +83,11 @@ by default) to `/etc/docker/daemon.json` and restarts the Docker daemon.
 The configured mirrors are printed from `docker info` in the
 "Configure Docker Hub registry mirror" step.
 
-To opt out:
+To opt out of either:
 
 ```yaml
 - uses: camunda/sdk-infra/actions/start-camunda@v1
   with:
+    image-cache: ''
     registry-mirror: ''
 ```

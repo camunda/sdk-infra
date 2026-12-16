@@ -41,6 +41,10 @@ inputs:
     description: 'Docker Hub registry mirror for the Docker daemon (Linux runners only), so pulls avoid the anonymous rate limit. Empty disables it.'
     required: false
     default: 'https://mirror.gcr.io'
+  image-cache:
+    description: 'Registry holding copies of the Docker Hub images (kept by mirror-docker-images.yml). Images found there are used instead of pulling from Docker Hub; the rest still come from Docker Hub. Empty disables it.'
+    required: false
+    default: 'ghcr.io/camunda/sdk-infra/docker-hub'
 
 runs:
   using: composite
@@ -81,6 +85,14 @@ runs:
       env:
         REGISTRY_MIRROR: ${{ inputs.registry-mirror }}
       run: bash "${{ github.action_path }}/configure-registry-mirror.sh"
+
+    - name: Pull images from the GHCR copy
+      shell: bash
+      working-directory: ${{ steps.resolve.outputs.dir }}
+      env:
+        IMAGE_CACHE: ${{ inputs.image-cache }}
+        STACK_FILE: ${{ steps.resolve.outputs.file }}
+      run: bash "${{ github.action_path }}/pull-image-cache.sh"
 
     - name: Start stack
       shell: bash
