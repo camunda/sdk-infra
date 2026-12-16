@@ -348,7 +348,8 @@ test('with require-human-approval on, the approved head is merged directly and p
   const branch = optInBranch();
   assert.match(branch, /direct_flags="--\$\{MERGE_METHOD\} --match-head-commit \$\{approved_head\}"/, 'the merge must be pinned to the head whose approval was verified');
   assert.match(branch, /if gh pr merge "\$pr" --repo "\$GH_REPO" \$direct_flags "\$\{direct_message\[@\]\}"; then/, 'the pinned flags must be the ones used for the merge');
-  assert.match(branch, /direct_message=\(--subject "\$\(jq -r \.title \/tmp\/pr\.json\)" --body "\$\(jq -r \.body \/tmp\/pr\.json\)"\)/, 'a squash merge must carry the title and description that were checked');
+  assert.match(branch, /direct_message=\(--subject "\$\(jq -r \.title \/tmp\/pr\.json\)"\)/, 'a squash merge must carry the title that was checked');
+  assert.doesNotMatch(branch, /direct_message=\([^\n]*--body/, 'the free-text description must never become the squash body');
   assert.doesNotMatch(branch.replace(/--disable-auto/g, ''), /--auto\b/, 'the opt-in path must never arm persistent auto-merge');
   assert.match(branch, /--disable-auto/, 'auto-merge armed before the gate was switched on must be disarmed');
   assert.match(branch, /"\$\{?mergeable\}?" != "CLEAN"|mergeStateStatus/, 'the merge must wait until GitHub reports the PR clean');

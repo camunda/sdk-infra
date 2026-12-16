@@ -10,9 +10,9 @@
 #   chore(gen)  documentation only (no release)
 #   fix(gen)    other changes                       (patch)
 #   feat(gen)   additions                           (minor)
-#   feat(gen) + a BREAKING CHANGE footer in the body (major); the PR is held for a human
-# The squash commit must take the PR title and body (repo setting: default commit message
-# "Pull request title and description"), or the footer never reaches the release.
+#   feat(gen)!  breaking changes                    (major); the PR is held for a human
+# The squash commit must take the PR title (repo setting: default commit message
+# "Default to pull request title"), or the title never reaches the release.
 #
 # Missing examples for new operations make the PR's coverage check fail, and the
 # follow-up agent (sdk-agent-pr-followup.yml, with `spec-sync/` among its branch
@@ -505,14 +505,12 @@ jobs:
             kind=$(jq -r .kind "${RUNNER_TEMP}/class.json") || return 1
             case "$kind" in none|chore|fix|feat|breaking) ;; *) echo "::error::${base}: could not classify the spec change."; return 1 ;; esac
             title=$(jq -r '.title // "chore(gen): sync upstream spec"' "${RUNNER_TEMP}/class.json")
-            # The body is the squash commit's body, so it is plain text and carries the
-            # breaking-change footer when there is one.
             summary_body="$(jq -r '.body // ""' "${RUNNER_TEMP}/class.json")"
-            # Backstop for the classifier: only a breaking classification may carry a
-            # release footer, since the body becomes the squash commit's message.
-            # Matches notes as conventional-commits-parser does: any case, after spaces, | or *.
-            if [ "$kind" != "breaking" ] && grep -qiE '^[[:space:]|*]*BREAKING[ -]CHANGE[:[:space:]]' <<< "$summary_body"; then
-              echo "::error::${base}: the ${kind} PR body contains a breaking-change footer; not publishing it."
+            # Backstop for the classifier: the title is the squash commit's header, so `!`,
+            # which releases a major, must appear exactly when the change is breaking.
+            if { [ "$kind" = "breaking" ] && [[ "$title" != *'!:'* ]]; } \
+                || { [ "$kind" != "breaking" ] && [[ "$title" == *'!:'* ]]; }; then
+              echo "::error::${base}: the ${kind} PR title '${title}' does not match its classification; not publishing it."
               return 1
             fi
             body="$(printf '%s\n\n%s\n' "$summary_body" "Synced from upstream by the Spec sync workflow (${RUN_URL}).")"

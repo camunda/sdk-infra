@@ -72,6 +72,16 @@ function maintenanceBranchConfig(branchName, major) {
   };
 }
 
+// A breaking change is marked with `!` in the header (`feat!:`, `feat(gen)!:`), and
+// only there: a `BREAKING CHANGE:` footer no longer counts. `noteKeywords: null` turns
+// footer notes off (an empty list would match any indented body line), and the
+// breaking header adds the note the major-release rule and the notes' BREAKING
+// CHANGES section read. Shared by the analyzer and the notes generator, so both agree.
+const PARSER_OPTS = {
+  breakingHeaderPattern: /^(\w*)(?:\((.*)\))?!: (.*)$/,
+  noteKeywords: null,
+};
+
 // The analysis and notes plugins every SDK shares. `changelog: false` leaves out
 // @semantic-release/changelog, whose CHANGELOG.md only reaches the repo through
 // a commit to the release branch; tag-only releases rely on GitHub Releases.
@@ -80,6 +90,7 @@ function basePlugins({ changelog = true } = {}) {
     [
       '@semantic-release/commit-analyzer',
       {
+        parserOpts: { ...PARSER_OPTS },
         releaseRules: [
           { type: 'feat', release: 'minor' },
           { type: 'fix', release: 'patch' },
@@ -89,7 +100,7 @@ function basePlugins({ changelog = true } = {}) {
         ],
       },
     ],
-    '@semantic-release/release-notes-generator',
+    ['@semantic-release/release-notes-generator', { parserOpts: { ...PARSER_OPTS } }],
     ...(changelog ? ['@semantic-release/changelog'] : []),
   ];
 }

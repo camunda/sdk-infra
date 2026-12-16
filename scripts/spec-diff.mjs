@@ -7,7 +7,8 @@
 //
 //   node spec-diff.mjs --old old.json --new new.json
 //     Prints { kind, title, body, findings } as JSON. kind is one of
-//     none | chore | fix | feat | breaking.
+//     none | chore | fix | feat | breaking; a breaking change is titled
+//     `feat(gen)!:`, the only breaking marker the shared release config reads.
 //
 // Rules, most severe wins:
 //   breaking  an operation, parameter, property, schema, enum value, response
@@ -466,7 +467,7 @@ export function diffSpecs(oldSpec, newSpec) {
 
 // Finding text quotes spec identifiers, which may contain anything. Control characters
 // become spaces, so no identifier can start a line of the commit message (and forge a
-// release footer such as BREAKING CHANGE); only classify() writes footers.
+// trailer or footer); the release type comes from the title alone.
 // GitHub skips push workflows when a commit message contains one of these directives
 // (and a skip-checks trailer), so an identifier quoting one would skip CI and release.
 const SKIP_DIRECTIVE = /\[\s*(skip\s+ci|ci\s+skip|no\s+ci|skip\s+actions|actions\s+skip)\s*\]/gi;
@@ -491,7 +492,7 @@ export function classify(oldSpec, newSpec) {
     chore: 'chore(gen): sync upstream spec',
     fix: 'fix(gen): sync upstream spec',
     feat: `feat(gen): sync upstream spec${added ? ` (+${added} operation${added === 1 ? '' : 's'})` : ''}`,
-    breaking: 'feat(gen): sync upstream spec',
+    breaking: 'feat(gen)!: sync upstream spec',
   }[kind];
 
   const lines = [];
@@ -504,10 +505,6 @@ export function classify(oldSpec, newSpec) {
     lines.push('');
   }
   if (kind === 'chore') lines.push('Documentation changes only.', '');
-  if (kind === 'breaking') {
-    const count = findings.filter((f) => f.kind === 'breaking').length;
-    lines.push(clip(`BREAKING CHANGE: the upstream spec removes or narrows ${count} part(s) of the API, listed above.`));
-  }
   const body = lines.join('\n').trim();
   return { kind, title, body, findings };
 }

@@ -340,6 +340,44 @@ describe("base plugins", () => {
   });
 });
 
+describe("breaking changes", () => {
+  // Runs the real analyzer and notes generator with the shared plugin options.
+  async function release(message) {
+    const config = loadConfig({ GITHUB_REF_NAME: "main" });
+    const opts = (name) => config.plugins.find((p) => Array.isArray(p) && p[0] === name)[1];
+    const { analyzeCommits } = await import("@semantic-release/commit-analyzer");
+    const { generateNotes } = await import("@semantic-release/release-notes-generator");
+    const ctx = {
+      commits: [{ hash: "a".repeat(40), message }],
+      logger: { log() {}, error() {} },
+      cwd: process.cwd(),
+      env: {},
+      options: { repositoryUrl: "https://github.com/o/r" },
+      lastRelease: {},
+      nextRelease: { version: "2.0.0", gitTag: "v2.0.0" },
+    };
+    const type = await analyzeCommits(opts("@semantic-release/commit-analyzer"), ctx);
+    const notes = await generateNotes(opts("@semantic-release/release-notes-generator"), ctx);
+    return { type, notes };
+  }
+
+  it("releases a major for ! in the header, with or without a scope", async () => {
+    for (const m of ["feat!: drop x", "feat(gen)!: sync upstream spec", "fix!: x"]) {
+      assert.equal((await release(m)).type, "major", m);
+    }
+    assert.match((await release("feat(gen)!: sync upstream spec")).notes, /BREAKING CHANGES/);
+  });
+
+  it("no longer reads a BREAKING CHANGE footer as breaking", async () => {
+    assert.equal((await release("feat: x\n\nBREAKING CHANGE: y")).type, "minor");
+    assert.equal((await release("fix: x\n\n* BREAKING CHANGE: y")).type, "patch");
+  });
+
+  it("does not take indented or bulleted body lines for notes", async () => {
+    assert.equal((await release("fix: x\n\n  indented: line\n* bullet: y")).type, "patch");
+  });
+});
+
 describe("tag-only release helpers", () => {
   const names = (plugins) => plugins.map((p) => (Array.isArray(p) ? p[0] : p));
 

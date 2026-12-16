@@ -16,11 +16,9 @@ We use Conventional Commits (enforced by commitlint in CI).
 Format:
 
 ```
-<type>(optional scope): <subject>
+<type>(optional scope)[!]: <subject>
 
 <body>
-
-BREAKING CHANGE: <explanation>
 ```
 
 Allowed types:
@@ -35,7 +33,7 @@ Rules:
 - Use imperative mood ("add support", not "added support").
 - Lowercase subject (except proper nouns). No PascalCase subjects.
 - Keep subject concise; body can include details, rationale, links.
-- Prefix breaking changes with `BREAKING CHANGE:` in body or footer.
+- Mark a breaking change with `!` before the colon (`feat!:`, `feat(api)!:`), and explain the break in the body. It releases a new major version and needs the `breaking-change-approved` label. A `BREAKING CHANGE:` footer no longer counts in SDKs on the shared release config; don't use it (python-semantic-release still reads it, and the breaking-change guard rejects it).
 
 ### Review-comment fix-ups
 
