@@ -156,7 +156,7 @@ SDKs' compose files are unchanged. Points that matter:
 
 | Action | Purpose |
 |---|---|
-| `actions/start-camunda/` | Start Docker-based Camunda stack for integration tests. Before `docker compose up` it configures `mirror.gcr.io` as the Docker daemon's Docker Hub mirror (Linux; `registry-mirror: ''` opts out), then pulls each Docker Hub image from the GHCR copy (`image-cache`) and tags it with its Docker Hub name, so compose only falls back to Docker Hub for images the copy lacks. See its README |
+| `actions/start-camunda/` | Start Docker-based Camunda stack for integration tests. Before `docker compose up` it configures `mirror.gcr.io` as the Docker daemon's Docker Hub mirror (Linux, anonymous pulls only: skipped when the Docker config holds Docker Hub credentials, as on GitHub-hosted runners, since the daemon would send them to the mirror; `registry-mirror: ''` opts out), then pulls each Docker Hub image from the GHCR copy (`image-cache`) and tags it with its Docker Hub name, so compose only falls back to Docker Hub for images the copy lacks. See its README |
 | `actions/stop-camunda/` | Stop and clean up Docker stack |
 | `actions/sync-readme-snippets/` | Sync README code blocks from source-of-truth example files |
 | `actions/check-example-coverage/` | Verify operation-map coverage against OpenAPI spec |

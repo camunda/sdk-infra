@@ -77,12 +77,18 @@ jobs:
         with:
           stack: ${{ matrix.stack }}
 
-      - name: Docker uses the default registry mirror
+      # The mirror is only for anonymous pulls: the daemon would send it any
+      # Docker Hub credentials, and GitHub-hosted runners ship with some.
+      - name: Registry mirror matches the Docker Hub credentials
         run: |
           mirrors="$(docker info --format '{{json .RegistryConfig.Mirrors}}')"
           echo "Registry mirrors: $mirrors"
-          # The daemon reports mirrors with a trailing slash.
-          jq -e 'any(.[]?; rtrimstr("/") == "https://mirror.gcr.io")' <<< "$mirrors"
+          if jq -e '(.auths // {}) | has("https://index.docker.io/v1/")' ~/.docker/config.json > /dev/null 2>&1; then
+            jq -e '(. // []) | length == 0' <<< "$mirrors"
+          else
+            # The daemon reports mirrors with a trailing slash.
+            jq -e 'any(.[]?; rtrimstr("/") == "https://mirror.gcr.io")' <<< "$mirrors"
+          fi
 
       - name: Wait for every service to be healthy
         # start-camunda only polls Camunda; this also covers Elasticsearch and Connectors.

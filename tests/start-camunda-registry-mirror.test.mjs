@@ -12,6 +12,7 @@ import { spawnSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
+  mkdirSync,
   statSync,
   mkdtempSync,
   readFileSync,
@@ -75,6 +76,7 @@ function run(env = {}) {
       RUNNER_OS: "Linux",
       REGISTRY_MIRROR: MIRROR,
       DOCKER_DAEMON_JSON: daemonJson,
+      DOCKER_CONFIG: path.join(dir, "docker-config"),
       ...env,
     },
   });
@@ -141,6 +143,29 @@ describe("configure-registry-mirror.sh", () => {
       assert.equal(restarts(), "");
     });
   }
+
+  for (const [why, cfg] of [
+    ["Docker Hub credentials are stored", JSON.stringify({ auths: { "https://index.docker.io/v1/": { auth: "x" } } })],
+    ["a credential store is configured", JSON.stringify({ credsStore: "secretservice" })],
+    ["the Docker config cannot be parsed", "{ not json"],
+  ]) {
+    it(`leaves Docker alone when ${why}`, () => {
+      mkdirSync(path.join(dir, "docker-config"));
+      writeFileSync(path.join(dir, "docker-config", "config.json"), cfg);
+      const r = run();
+      assert.equal(r.status, 0, r.stderr);
+      assert.ok(!existsSync(daemonJson), "daemon.json should not be written");
+      assert.equal(restarts(), "");
+    });
+  }
+
+  it("configures the mirror when only other registries have credentials", () => {
+    mkdirSync(path.join(dir, "docker-config"));
+    writeFileSync(path.join(dir, "docker-config", "config.json"), JSON.stringify({ auths: { "ghcr.io": { auth: "x" } } }));
+    const r = run();
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(config()["registry-mirrors"], [MIRROR]);
+  });
 
   it("keeps the mode of an existing daemon.json", () => {
     writeConfig(JSON.stringify({ proxies: { "http-proxy": "http://u:p@proxy" } }), 0o600);

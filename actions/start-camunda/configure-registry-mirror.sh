@@ -9,6 +9,11 @@
 # exception is a daemon that is not running even with its original
 # configuration restored, since nothing can start without Docker.
 #
+# Only for anonymous pulls: the daemon sends any Docker Hub credentials it is
+# given to every endpoint it tries, mirrors included. GitHub-hosted runners
+# ship with Docker Hub credentials in ~/.docker/config.json, so there the
+# mirror is skipped.
+#
 # Env:
 #   REGISTRY_MIRROR     mirror URL; empty disables this step
 #   DOCKER_DAEMON_JSON  daemon config path (default /etc/docker/daemon.json)
@@ -35,6 +40,14 @@ if ! [[ "$mirror" =~ ^https?://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,
   skip "registry-mirror '$mirror' is not a valid http(s) URL"
 fi
 command -v jq > /dev/null || skip "jq is not installed"
+# A credential store cannot be inspected, so it counts as holding Docker Hub
+# credentials, as does a config that cannot be parsed.
+docker_config="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
+if [ -s "$docker_config" ] &&
+  ! jq -e '(.credsStore // "") == "" and ((.auths // {}) | keys | map(select(test("(^|//)(index\\.)?docker\\.io(/|$)"))) | length == 0) and ((.credHelpers // {}) | keys | map(select(test("docker\\.io"))) | length == 0)' "$docker_config" > /dev/null; then
+  echo "Docker Hub credentials may be configured in $docker_config; not configuring a registry mirror, which would be sent them"
+  exit 0
+fi
 # -n: with no passwordless sudo, fail instead of waiting for a password.
 sudo -n true 2> /dev/null || skip "passwordless sudo is not available"
 
