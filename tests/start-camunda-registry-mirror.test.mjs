@@ -64,6 +64,9 @@ echo "$*" >> "${restartLog}"; [ "$(wc -l < "${restartLog}")" -gt "\${STUB_RESTAR
     `case "$1" in
   ps) [ -z "\${STUB_PS_FAILS:-}" ] || exit 1; printf "%s" "\${STUB_RUNNING:-}" ;;
   info) [ -z "\${STUB_DOCKER_DOWN:-}" ] || exit 1
+    # STUB_INFO_FAILS docker info calls fail before they succeed.
+    n=$(( $(cat "${path.join(dir, "info-calls")}" 2> /dev/null || echo 0) + 1 )); echo "$n" > "${path.join(dir, "info-calls")}"
+    [ "$n" -gt "\${STUB_INFO_FAILS:-0}" ] || exit 1
     if [[ "$3" == *json* ]]; then
       # The daemon's mirrors are what daemon.json says, unless a test overrides them.
       [ -z "\${STUB_ACTIVE_MIRRORS:-}" ] || { echo "$STUB_ACTIVE_MIRRORS"; exit 0; }
@@ -83,6 +86,7 @@ function run(env = {}) {
       REGISTRY_MIRROR: MIRROR,
       DOCKER_DAEMON_JSON: daemonJson,
       DOCKER_CONFIG: path.join(dir, "docker-config"),
+      MIRROR_INFO_RETRY_DELAY: "0",
       ...env,
     },
   });
@@ -213,6 +217,23 @@ describe("configure-registry-mirror.sh", () => {
       const r = run({ STUB_ACTIVE_MIRRORS: JSON.stringify([`${MIRROR}/`]) });
       assert.equal(r.status, 1);
       assert.match(r.stdout, /::error::.*does not configure it/);
+    });
+
+    it("retries a docker info that fails, then removes the mirror", () => {
+      withCredentials();
+      writeConfig(JSON.stringify({ "registry-mirrors": [MIRROR] }));
+      const r = run({ STUB_INFO_FAILS: "2" });
+      assert.equal(r.status, 0, r.stderr);
+      assert.deepEqual(config(), {});
+    });
+
+    it("fails when the daemon's mirrors cannot be read", () => {
+      withCredentials();
+      writeConfig(JSON.stringify({ "registry-mirrors": [MIRROR] }));
+      const r = run({ STUB_INFO_FAILS: "3" });
+      assert.equal(r.status, 1);
+      assert.match(r.stdout, /::error::Cannot read the Docker daemon's registry mirrors/);
+      assert.equal(restarts(), "");
     });
 
     it("only warns about mirrors it did not add", () => {

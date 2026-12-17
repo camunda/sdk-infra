@@ -19,6 +19,7 @@
 # Env:
 #   REGISTRY_MIRROR     mirror URL; empty disables this step
 #   DOCKER_DAEMON_JSON  daemon config path (default /etc/docker/daemon.json)
+#   MIRROR_INFO_RETRY_DELAY  seconds between docker info retries (default 2)
 set -euo pipefail
 
 mirror="${REGISTRY_MIRROR:-}"
@@ -52,7 +53,21 @@ command -v jq > /dev/null || skip "jq is not installed"
 docker_config="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
 if [ -s "$docker_config" ] &&
   ! jq -e '(.credsStore // "") == "" and ((.auths // {}) | keys | map(select(test("(^|//)(index\\.)?docker\\.io(/|$)"))) | length == 0) and ((.credHelpers // {}) | keys | map(select(test("docker\\.io"))) | length == 0)' "$docker_config" > /dev/null; then
-  active="$(docker info --format '{{json .RegistryConfig.Mirrors}}' 2> /dev/null)" || active=null
+  # An unreadable mirror list is not an empty one: fail rather than risk
+  # pulling through a mirror left by an earlier run.
+  active=''
+  for attempt in 1 2 3; do
+    if active="$(docker info --format '{{json .RegistryConfig.Mirrors}}' 2> /dev/null)" &&
+      jq -e 'type == "array" or . == null' <<< "$active" > /dev/null 2>&1; then
+      break
+    fi
+    active=''
+    [ "$attempt" -eq 3 ] || sleep "${MIRROR_INFO_RETRY_DELAY:-2}"
+  done
+  if [ -z "$active" ]; then
+    echo "::error::Cannot read the Docker daemon's registry mirrors, so cannot tell whether the Docker Hub credentials in $docker_config would be sent to one"
+    exit 1
+  fi
   others="$(jq -r --arg m "$mirror" '[.[]? | select(rtrimstr("/") != ($m | rtrimstr("/")))] | join(", ")' <<< "$active" 2> /dev/null)" || others=''
   if [ -n "$others" ]; then
     echo "::warning::The Docker daemon uses registry mirrors $others, which will be sent the Docker Hub credentials in $docker_config"
