@@ -8,6 +8,11 @@
 #     with:
 #       stack: full
 #       version: 8.10.0
+#       # Optional: pull as the team's Docker Hub account (job needs id-token: write)
+#       vault-addr: ${{ secrets.VAULT_ADDR }}
+#       vault-jwt-path: ${{ secrets.VAULT_JWT_PATH }}
+#       vault-jwt-role: ${{ secrets.VAULT_JWT_ROLE }}
+#       vault-jwt-audience: ${{ secrets.VAULT_JWT_AUDIENCE }}
 
 name: Start Camunda
 description: Start a Camunda Docker Compose stack for integration testing.
@@ -37,6 +42,26 @@ inputs:
     description: 'Path to the Docker Compose directory. Defaults to the action bundled files.'
     required: false
     default: ''
+  vault-addr:
+    description: 'Vault address (secrets.VAULT_ADDR). With the other vault-* inputs, logs in to Docker Hub with the team read-only account before pulling, so pulls avoid the anonymous rate limit. Empty pulls with whatever Docker Hub credentials the runner has. The job needs id-token: write.'
+    required: false
+    default: ''
+  vault-jwt-path:
+    description: 'Vault JWT auth path (secrets.VAULT_JWT_PATH).'
+    required: false
+    default: ''
+  vault-jwt-role:
+    description: 'Vault JWT role (secrets.VAULT_JWT_ROLE).'
+    required: false
+    default: ''
+  vault-jwt-audience:
+    description: 'Vault JWT audience (secrets.VAULT_JWT_AUDIENCE).'
+    required: false
+    default: ''
+  dockerhub-vault-path:
+    description: 'Vault secret holding the Docker Hub account (REGISTRY_HUB_DOCKER_COM_USR and REGISTRY_HUB_DOCKER_COM_PSW_READ_ONLY).'
+    required: false
+    default: 'secret/data/products/agentic-experience/ci/github-actions'
   registry-mirror:
     description: 'Docker Hub registry mirror for the Docker daemon (Linux runners only), so pulls avoid the anonymous rate limit. Empty disables it.'
     required: false
@@ -75,6 +100,36 @@ runs:
         if [ -n "${{ inputs.elastic-version }}" ]; then
           echo "ELASTIC_VERSION=${{ inputs.elastic-version }}" >> $GITHUB_ENV
         fi
+
+    # Failures here only warn: the stack can still be pulled without the account.
+    - name: Import Docker Hub credentials
+      id: dockerhub-secrets
+      if: inputs.vault-addr != ''
+      continue-on-error: true
+      uses: hashicorp/vault-action@892a26828f195e65540a40b4768ae4571f51ebfc # v4.0.0
+      with:
+        url: ${{ inputs.vault-addr }}
+        method: jwt
+        path: ${{ inputs.vault-jwt-path }}
+        role: ${{ inputs.vault-jwt-role }}
+        jwtGithubAudience: ${{ inputs.vault-jwt-audience }}
+        exportEnv: false
+        secrets: |
+          ${{ inputs.dockerhub-vault-path }} REGISTRY_HUB_DOCKER_COM_USR | DOCKERHUB_USERNAME ;
+          ${{ inputs.dockerhub-vault-path }} REGISTRY_HUB_DOCKER_COM_PSW_READ_ONLY | DOCKERHUB_TOKEN ;
+
+    # Before the mirror step: docker login stores the credentials in the
+    # Docker config, which makes that step skip (or remove) the mirror.
+    - name: Log in to Docker Hub
+      id: dockerhub
+      shell: bash
+      working-directory: ${{ steps.resolve.outputs.dir }}
+      env:
+        VAULT_ADDR_SET: ${{ inputs.vault-addr != '' }}
+        IMPORT_OUTCOME: ${{ steps.dockerhub-secrets.outcome }}
+        DOCKERHUB_USERNAME: ${{ steps.dockerhub-secrets.outputs.DOCKERHUB_USERNAME }}
+        DOCKERHUB_TOKEN: ${{ steps.dockerhub-secrets.outputs.DOCKERHUB_TOKEN }}
+      run: bash "${{ github.action_path }}/dockerhub-login.sh"
 
     - name: Configure Docker Hub registry mirror
       shell: bash

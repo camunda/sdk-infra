@@ -134,7 +134,7 @@ The currently promoted stable major is set via the `CAMUNDA_SDK_CURRENT_STABLE_M
 
 | Action | Purpose |
 |---|---|
-| `actions/start-camunda/` | Start Docker-based Camunda stack for integration tests. Before `docker compose up` it configures `mirror.gcr.io` as the Docker daemon's Docker Hub mirror (Linux, anonymous pulls only: skipped when the Docker config holds Docker Hub credentials, as on GitHub-hosted runners, since the daemon would send them to the mirror; `registry-mirror: ''` opts out). See its README |
+| `actions/start-camunda/` | Start Docker-based Camunda stack for integration tests. With the `vault-*` inputs (job needs `id-token: write`) it first logs in to Docker Hub with the team's read-only account from Vault (`dockerhub-vault-path`), unless the daemon has a registry mirror. Before `docker compose up` it then configures `mirror.gcr.io` as the Docker daemon's Docker Hub mirror (Linux, anonymous pulls only: skipped when the Docker config holds Docker Hub credentials, as on GitHub-hosted runners, since the daemon would send them to the mirror; `registry-mirror: ''` opts out). See its README |
 | `actions/stop-camunda/` | Stop and clean up Docker stack |
 | `actions/sync-readme-snippets/` | Sync README code blocks from source-of-truth example files |
 | `actions/check-example-coverage/` | Verify operation-map coverage against OpenAPI spec |
