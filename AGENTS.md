@@ -130,33 +130,11 @@ The currently promoted stable major is set via the `CAMUNDA_SDK_CURRENT_STABLE_M
 | `sdk-issue-labels.yml` | Label issues from the issue form and from `Type:` / `Found-by:` / `Affects:` / `Severity:` lines, so issues opened by people and by agents over the API are labelled alike. Rules in `scripts/issue-triage.mjs`; flags incomplete bugs with `needs-triage` and one comment. Callers must grant `issues: write` |
 | `sdk-backport.yml` | Backport a merged PR to `stable/N` (label `backport stable/N` or `/backport` comment) with korthout/backport-action as `camunda-sdk-automation`, then regenerate the generated paths on each backport branch from the target branch. Per-repo `.github/backport.yml` (rules in `scripts/backport-config.mjs`, schema `schema/backport.schema.json`) and optional `.github/actions/codegen-setup`, both read from the target branch. The generator runs in a credential-less job; optional `post-cherry-pick` adapts hand-written code in a separate commit confined to files the backport changes; conflict commits are reworded to the source PR title; `publish` pushes only a verified fast-forward of those commits. Callers must grant `contents: read`, `id-token: write`, `pull-requests: write` |
 
-#### GHCR copy of Docker Hub images
-
-`mirror-docker-images.yml` (scheduled hourly, not callable) keeps
-`ghcr.io/camunda/sdk-infra/docker-hub/<image>:<tag>` in step with the
-`camunda/*` Docker Hub images that the SDKs' `docker/` compose files use on
-`main` and `stable/*` (discovery in `.github/scripts/discover-mirror-images.mjs`).
-`start-camunda` pulls from it and falls back to Docker Hub per image, so the
-SDKs' compose files are unchanged. Points that matter:
-
-- **Public repos are read with `GITHUB_TOKEN`.** Only the internal Java repo
-  uses a camunda-sdk-automation token, minted for it alone, so a missing App
-  installation there cannot stop the rest being refreshed.
-- **Allow-list `camunda/*`.** The packages are public under the camunda org,
-  so discovery never copies anything else, whatever a compose file names.
-- **Digests are compared with a HEAD request**, which Docker Hub does not count
-  as a pull; only changed tags are copied.
-- **New packages start private.** An org owner makes each one public once
-  (Package settings). Until then `start-camunda` silently uses Docker Hub.
-- **The image normalisation is duplicated** in
-  `actions/start-camunda/pull-image-cache.sh` (bash) and the discovery script
-  (JS); `tests/image-mirror.test.mjs` checks that they agree.
-
 #### Composite actions
 
 | Action | Purpose |
 |---|---|
-| `actions/start-camunda/` | Start Docker-based Camunda stack for integration tests. Before `docker compose up` it configures `mirror.gcr.io` as the Docker daemon's Docker Hub mirror (Linux, anonymous pulls only: skipped when the Docker config holds Docker Hub credentials, as on GitHub-hosted runners, since the daemon would send them to the mirror; `registry-mirror: ''` opts out), then pulls each Docker Hub image from the GHCR copy (`image-cache`) and tags it with its Docker Hub name, so compose only falls back to Docker Hub for images the copy lacks. See its README |
+| `actions/start-camunda/` | Start Docker-based Camunda stack for integration tests. Before `docker compose up` it configures `mirror.gcr.io` as the Docker daemon's Docker Hub mirror (Linux, anonymous pulls only: skipped when the Docker config holds Docker Hub credentials, as on GitHub-hosted runners, since the daemon would send them to the mirror; `registry-mirror: ''` opts out). See its README |
 | `actions/stop-camunda/` | Stop and clean up Docker stack |
 | `actions/sync-readme-snippets/` | Sync README code blocks from source-of-truth example files |
 | `actions/check-example-coverage/` | Verify operation-map coverage against OpenAPI spec |
