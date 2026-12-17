@@ -5,10 +5,19 @@ Camunda's health endpoint answers. Pair it with [`stop-camunda`](../stop-camunda
 which captures the container logs and tears the stack down.
 
 ```yaml
-- uses: camunda/sdk-infra/actions/start-camunda@v1
-  with:
-    stack: full
-    version: 8.10.0
+integration:
+  permissions:
+    contents: read
+    id-token: write # Vault login for the Docker Hub account
+  steps:
+    - uses: camunda/sdk-infra/actions/start-camunda@v1
+      with:
+        stack: full
+        version: 8.10.0
+        vault-addr: ${{ secrets.VAULT_ADDR }}
+        vault-jwt-path: ${{ secrets.VAULT_JWT_PATH }}
+        vault-jwt-role: ${{ secrets.VAULT_JWT_ROLE }}
+        vault-jwt-audience: ${{ secrets.VAULT_JWT_AUDIENCE }}
 ```
 
 ## Inputs
@@ -21,41 +30,32 @@ which captures the container logs and tears the stack down.
 | `elastic-version` | from `docker/.env` | Elasticsearch version. |
 | `max-attempts` | `60` | Health checks to make, 5 seconds apart. |
 | `docker-dir` | the bundled `docker/` | Directory holding `docker-compose.yaml` and `docker-compose-full.yaml`. |
-| `registry-mirror` | `https://mirror.gcr.io` | Docker Hub registry mirror for the Docker daemon. Empty disables it. |
-| `image-cache` | `ghcr.io/camunda/sdk-infra/docker-hub` | Registry holding GHCR copies of the stack's Docker Hub images. Empty disables it. |
+| `vault-addr`, `vault-jwt-path`, `vault-jwt-role`, `vault-jwt-audience` | empty | Vault JWT login, from the repo's `VAULT_*` secrets. When set, the action logs in to Docker Hub with the team account before pulling. |
+| `dockerhub-vault-path` | `secret/data/products/agentic-experience/ci/github-actions` | Vault secret with `REGISTRY_HUB_DOCKER_COM_USR` and `REGISTRY_HUB_DOCKER_COM_PSW_READ_ONLY`. |
+| `registry-mirror` | `https://mirror.gcr.io` | Docker Hub registry mirror, used only for anonymous pulls. Empty disables it. |
 
-## GHCR image copy
+## Docker Hub login
 
-Pulls from `mirror.gcr.io` still depend on Google's cache having the image,
-and it serves moving tags such as `8.11-SNAPSHOT` poorly. So the action first
-tries a copy on GitHub's own registry:
+Docker Hub rate-limits pulls, and the shared GitHub runners share their
+allowance, so busy periods fail `docker compose up` with
+`429 Too Many Requests` (camunda/sdk-infra#168). With the `vault-*` inputs set,
+the action reads the team's read-only Docker Hub account from Vault and runs
+`docker login` first, so pulls count against that account instead.
 
-1. [`mirror-docker-images.yml`](../../.github/workflows/mirror-docker-images.yml)
-   runs hourly in sdk-infra. It reads `docker/` on `main` and `stable/*` of
-   each SDK repo, lists the `camunda/*` Docker Hub images the compose files
-   use (resolving `.env` and `${VAR:-default}`), and copies any whose digest
-   on Docker Hub has changed to `ghcr.io/camunda/sdk-infra/docker-hub/<image>:<tag>`.
-2. Before `docker compose up`, this action lists the stack's images with
-   `docker compose config --images`, pulls each Docker Hub image from
-   `image-cache`, and tags it with its Docker Hub name. Compose only pulls
-   images it does not already have, so it uses those as they are.
+- **The job needs `id-token: write`** for the Vault JWT login, and the repo's
+  Vault role must be allowed to read `dockerhub-vault-path`.
+- **Falls back rather than failing.** With no `vault-addr` (including fork and
+  Dependabot PRs, which get no secrets), or when Vault or `docker login`
+  fails, the action warns and pulls as the runner otherwise would.
+- **Never logs in while a mirror is configured.** The daemon sends Docker Hub
+  credentials to registry mirrors too, so if `docker info` lists any (or
+  cannot be read), the action does not log in.
 
-The SDKs' compose files need no change. Anything not in the copy (a tag
-added since the last refresh, an image outside `camunda/*`, or everything
-while the packages are still private) is pulled by compose as before, through
-the registry mirror. A Docker Hub outage only stops the refresh, not CI.
+## Docker Hub registry mirror (anonymous pulls only)
 
-A moving tag can be up to an hour (plus however long a failing refresh lasts)
-behind Docker Hub. Set `image-cache: ''` if a job must test the very newest
-`SNAPSHOT` build.
-
-## Docker Hub registry mirror
-
-Docker Hub rate-limits anonymous pulls, and the shared GitHub runners share
-the anonymous allowance, so busy periods fail `docker compose up` with
-`429 Too Many Requests` (camunda/sdk-infra#168). Before starting the stack, the
-action therefore adds `registry-mirror` (Google's Docker Hub pull-through cache
-by default) to `/etc/docker/daemon.json` and restarts the Docker daemon.
+When the runner has no Docker Hub credentials, the action adds
+`registry-mirror` (Google's Docker Hub pull-through cache by default) to
+`/etc/docker/daemon.json` and restarts the Docker daemon.
 
 - **Anonymous pulls only.** The daemon sends any Docker Hub credentials it is
   given to every endpoint it tries, mirrors included. So the mirror is
@@ -96,11 +96,10 @@ by default) to `/etc/docker/daemon.json` and restarts the Docker daemon.
 The configured mirrors are printed from `docker info` in the
 "Configure Docker Hub registry mirror" step.
 
-To opt out of either:
+To opt out:
 
 ```yaml
 - uses: camunda/sdk-infra/actions/start-camunda@v1
   with:
-    image-cache: ''
     registry-mirror: ''
 ```
