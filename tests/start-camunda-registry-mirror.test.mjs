@@ -63,6 +63,12 @@ echo "$*" >> "${restartLog}"; [ "$(wc -l < "${restartLog}")" -gt "\${STUB_RESTAR
     "docker",
     `case "$1" in
   ps) [ -z "\${STUB_PS_FAILS:-}" ] || exit 1; printf "%s" "\${STUB_RUNNING:-}" ;;
+  info) [ -z "\${STUB_DOCKER_DOWN:-}" ] || exit 1
+    if [[ "$3" == *json* ]]; then
+      # The daemon's mirrors are what daemon.json says, unless a test overrides them.
+      [ -z "\${STUB_ACTIVE_MIRRORS:-}" ] || { echo "$STUB_ACTIVE_MIRRORS"; exit 0; }
+      jq -c '.["registry-mirrors"] // null' "${daemonJson}" 2> /dev/null || echo null
+    else echo "docker $*"; fi ;;
   *) [ -z "\${STUB_DOCKER_DOWN:-}" ] || exit 1; echo "docker $*" ;;
 esac`,
   );
@@ -158,6 +164,68 @@ describe("configure-registry-mirror.sh", () => {
       assert.equal(restarts(), "");
     });
   }
+
+  describe("with Docker Hub credentials and the mirror left by an earlier run", () => {
+    const withCredentials = () => {
+      mkdirSync(path.join(dir, "docker-config"));
+      writeFileSync(
+        path.join(dir, "docker-config", "config.json"),
+        JSON.stringify({ auths: { "https://index.docker.io/v1/": { auth: "x" } } }),
+      );
+    };
+
+    it("removes the mirror, keeping other settings and mirrors", () => {
+      withCredentials();
+      writeConfig(JSON.stringify({ "log-level": "warn", "registry-mirrors": [`${MIRROR}/`, "https://other.example"] }));
+      const r = run();
+      assert.equal(r.status, 0, r.stderr);
+      assert.deepEqual(config(), { "log-level": "warn", "registry-mirrors": ["https://other.example"] });
+      assert.equal(restarts(), "restart docker");
+      assert.match(r.stdout, /::warning::.*https:\/\/other\.example, which will be sent/);
+    });
+
+    it("drops registry-mirrors when the mirror was the only one", () => {
+      withCredentials();
+      writeConfig(JSON.stringify({ "registry-mirrors": [MIRROR] }));
+      const r = run();
+      assert.equal(r.status, 0, r.stderr);
+      assert.deepEqual(config(), {});
+    });
+
+    for (const [why, env] of [
+      ["containers are running", { STUB_RUNNING: "abc123\n" }],
+      ["passwordless sudo is unavailable", { STUB_NO_SUDO: "1" }],
+      ["Docker will not restart without it", { STUB_RESTART_FAILS: "1" }],
+    ]) {
+      it(`fails rather than pull through it when ${why}`, () => {
+        withCredentials();
+        const original = JSON.stringify({ "registry-mirrors": [MIRROR] });
+        writeConfig(original);
+        const r = run(env);
+        assert.equal(r.status, 1);
+        assert.match(r.stdout, /::error::.*would be sent the Docker Hub credentials/);
+        assert.deepEqual(config(), JSON.parse(original));
+      });
+    }
+
+    it("fails when the daemon has the mirror from outside daemon.json", () => {
+      withCredentials();
+      const r = run({ STUB_ACTIVE_MIRRORS: JSON.stringify([`${MIRROR}/`]) });
+      assert.equal(r.status, 1);
+      assert.match(r.stdout, /::error::.*does not configure it/);
+    });
+
+    it("only warns about mirrors it did not add", () => {
+      withCredentials();
+      const original = JSON.stringify({ "registry-mirrors": ["https://other.example"] });
+      writeConfig(original);
+      const r = run();
+      assert.equal(r.status, 0, r.stderr);
+      assert.match(r.stdout, /::warning::.*other\.example/);
+      assert.equal(readFileSync(daemonJson, "utf8"), original);
+      assert.equal(restarts(), "");
+    });
+  });
 
   it("configures the mirror when only other registries have credentials", () => {
     mkdirSync(path.join(dir, "docker-config"));

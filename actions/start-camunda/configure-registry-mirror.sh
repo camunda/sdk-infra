@@ -12,7 +12,9 @@
 # Only for anonymous pulls: the daemon sends any Docker Hub credentials it is
 # given to every endpoint it tries, mirrors included. GitHub-hosted runners
 # ship with Docker Hub credentials in ~/.docker/config.json, so there the
-# mirror is skipped.
+# mirror is not added. If an earlier anonymous run on a reused runner left it
+# in place, it is removed instead, and anything that stops that is an error:
+# pulling would send the credentials to the mirror.
 #
 # Env:
 #   REGISTRY_MIRROR     mirror URL; empty disables this step
@@ -22,7 +24,12 @@ set -euo pipefail
 mirror="${REGISTRY_MIRROR:-}"
 daemon_json="${DOCKER_DAEMON_JSON:-/etc/docker/daemon.json}"
 
+mode=add
 skip() {
+  if [ "$mode" = remove ]; then
+    echo "::error::$1, so registry mirror $mirror cannot be removed and would be sent the Docker Hub credentials"
+    exit 1
+  fi
   echo "::warning::$1; pulling from Docker Hub directly"
   exit 0
 }
@@ -45,8 +52,17 @@ command -v jq > /dev/null || skip "jq is not installed"
 docker_config="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
 if [ -s "$docker_config" ] &&
   ! jq -e '(.credsStore // "") == "" and ((.auths // {}) | keys | map(select(test("(^|//)(index\\.)?docker\\.io(/|$)"))) | length == 0) and ((.credHelpers // {}) | keys | map(select(test("docker\\.io"))) | length == 0)' "$docker_config" > /dev/null; then
-  echo "Docker Hub credentials may be configured in $docker_config; not configuring a registry mirror, which would be sent them"
-  exit 0
+  active="$(docker info --format '{{json .RegistryConfig.Mirrors}}' 2> /dev/null)" || active=null
+  others="$(jq -r --arg m "$mirror" '[.[]? | select(rtrimstr("/") != ($m | rtrimstr("/")))] | join(", ")' <<< "$active" 2> /dev/null)" || others=''
+  if [ -n "$others" ]; then
+    echo "::warning::The Docker daemon uses registry mirrors $others, which will be sent the Docker Hub credentials in $docker_config"
+  fi
+  if ! jq -e --arg m "$mirror" 'any(.[]?; rtrimstr("/") == ($m | rtrimstr("/")))' <<< "$active" > /dev/null 2>&1; then
+    echo "Docker Hub credentials may be configured in $docker_config; not configuring a registry mirror, which would be sent them"
+    exit 0
+  fi
+  echo "Docker Hub credentials may be configured in $docker_config; removing registry mirror $mirror, which an earlier run configured"
+  mode=remove
 fi
 # -n: with no passwordless sudo, fail instead of waiting for a password.
 sudo -n true 2> /dev/null || skip "passwordless sudo is not available"
@@ -54,7 +70,7 @@ sudo -n true 2> /dev/null || skip "passwordless sudo is not available"
 # Restarting the daemon stops every running container, such as a job's
 # service containers. Rather than take those down, do without the mirror.
 running="$(docker ps -q)" || skip "Cannot list running containers"
-[ -z "$running" ] || skip "Containers are already running, so Docker is not restarted to add the registry mirror"
+[ -z "$running" ] || skip "Containers are already running, so Docker is not restarted to change the registry mirrors"
 # The daemon is restarted through systemd, so it has to be managing it.
 sudo -n systemctl is-active --quiet docker || skip "Docker is not an active systemd service"
 
@@ -66,12 +82,21 @@ if sudo -n test -e "$daemon_json"; then
   [ -n "$current" ] || current='{}'
 fi
 
-# Put the mirror first and keep any mirrors and settings already configured.
-updated="$(jq --arg m "$mirror" \
-  '.["registry-mirrors"] = ([$m] + ((.["registry-mirrors"] // []) - [$m]))' \
-  <<< "$current")" || skip "$daemon_json is not valid JSON"
+# $m is a jq variable, not a shell one.
+# shellcheck disable=SC2016
+if [ "$mode" = add ]; then
+  # Put the mirror first and keep any mirrors and settings already configured.
+  filter='.["registry-mirrors"] = ([$m] + ((.["registry-mirrors"] // []) - [$m]))'
+else
+  # Drop the mirror (with or without a trailing slash) and keep the rest.
+  filter='.["registry-mirrors"] = [(.["registry-mirrors"] // [])[] | select(rtrimstr("/") != ($m | rtrimstr("/")))]
+    | if .["registry-mirrors"] == [] then del(.["registry-mirrors"]) else . end'
+fi
+updated="$(jq --arg m "$mirror" "$filter" <<< "$current")" || skip "$daemon_json is not valid JSON"
 
 if [ "$(jq -S . <<< "$current")" = "$(jq -S . <<< "$updated")" ]; then
+  # Removing: the daemon has the mirror from somewhere other than daemon.json.
+  [ "$mode" = add ] || skip "$daemon_json does not configure it"
   echo "Registry mirror $mirror is already configured"
   docker info --format 'Registry mirrors: {{.RegistryConfig.Mirrors}}'
   exit 0
@@ -103,7 +128,7 @@ if command -v dockerd > /dev/null; then
   printf '%s\n' "$updated" > "$candidate"
   if ! sudo -n dockerd --validate --config-file "$candidate" > /dev/null 2>&1; then
     rm -f "$candidate"
-    skip "dockerd rejects the configuration with registry mirror $mirror"
+    skip "dockerd rejects the updated configuration"
   fi
   rm -f "$candidate"
 fi
@@ -111,7 +136,7 @@ fi
 replace_config "$updated" || skip "Cannot write $daemon_json"
 
 if ! sudo -n systemctl restart docker; then
-  echo "::warning::Docker did not restart with registry mirror $mirror; restoring the previous configuration"
+  echo "::warning::Docker did not restart with the updated registry mirrors; restoring the previous configuration"
   if [ "$existed" = true ]; then
     replace_config "$current" || echo "::warning::Cannot restore $daemon_json"
   else
@@ -121,7 +146,14 @@ if ! sudo -n systemctl restart docker; then
     echo "::error::Docker is not running after restoring its previous configuration"
     exit 1
   fi
+  # The restored configuration has the mirror back.
+  [ "$mode" = add ] || skip "Docker did not restart without it"
   exit 0
 fi
 
+if [ "$mode" = remove ] &&
+  ! docker info --format '{{json .RegistryConfig.Mirrors}}' |
+  jq -e --arg m "$mirror" 'all(.[]?; rtrimstr("/") != ($m | rtrimstr("/")))' > /dev/null; then
+  skip "the Docker daemon still reports it after the restart"
+fi
 docker info --format 'Registry mirrors: {{.RegistryConfig.Mirrors}}'
