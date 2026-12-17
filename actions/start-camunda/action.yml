@@ -82,6 +82,8 @@ runs:
 
     - name: Configure Docker Hub registry mirror
       shell: bash
+      # Same directory as the pulls, so a relative DOCKER_CONFIG means the same.
+      working-directory: ${{ steps.resolve.outputs.dir }}
       env:
         REGISTRY_MIRROR: ${{ inputs.registry-mirror }}
       run: bash "${{ github.action_path }}/configure-registry-mirror.sh"

@@ -47,12 +47,33 @@ fi
 if ! [[ "$mirror" =~ ^https?://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$ ]]; then
   skip "registry-mirror '$mirror' is not a valid http(s) URL"
 fi
-command -v jq > /dev/null || skip "jq is not installed"
+if ! command -v jq > /dev/null; then
+  # Without jq the credentials cannot be checked, so a mirror an earlier run
+  # left behind (or any other) might be sent them.
+  if ! active="$(docker info --format '{{range .RegistryConfig.Mirrors}}{{.}} {{end}}')"; then
+    echo "::error::jq is not installed and the Docker daemon's registry mirrors cannot be read, so cannot tell whether Docker Hub credentials would be sent to one"
+    exit 1
+  fi
+  if [ -n "${active// /}" ]; then
+    echo "::error::jq is not installed, so cannot tell whether Docker Hub credentials would be sent to registry mirrors $active"
+    exit 1
+  fi
+  skip "jq is not installed"
+fi
 # A credential store cannot be inspected, so it counts as holding Docker Hub
-# credentials, as does a config that cannot be parsed.
+# credentials, as does a config that cannot be parsed. So does an installed
+# pass or secretservice helper: with no credentials in the config, the CLI
+# picks one of those as its store without being told to. Run this in the
+# directory the pulls run in, so a relative DOCKER_CONFIG resolves the same.
 docker_config="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
-if [ -s "$docker_config" ] &&
-  ! jq -e '(.credsStore // "") == "" and ((.auths // {}) | keys | map(select(test("(^|//)(index\\.)?docker\\.io(/|$)"))) | length == 0) and ((.credHelpers // {}) | keys | map(select(test("docker\\.io"))) | length == 0)' "$docker_config" > /dev/null; then
+has_credentials() {
+  if command -v docker-credential-pass > /dev/null || command -v docker-credential-secretservice > /dev/null; then
+    return 0
+  fi
+  [ -s "$docker_config" ] &&
+    ! jq -e '(.credsStore // "") == "" and ((.auths // {}) | keys | map(select(test("(^|//)(index\\.)?docker\\.io(/|$)"))) | length == 0) and ((.credHelpers // {}) | keys | map(select(test("docker\\.io"))) | length == 0)' "$docker_config" > /dev/null
+}
+if has_credentials; then
   # An unreadable mirror list is not an empty one: fail rather than risk
   # pulling through a mirror left by an earlier run.
   active=''
@@ -65,18 +86,18 @@ if [ -s "$docker_config" ] &&
     [ "$attempt" -eq 3 ] || sleep "${MIRROR_INFO_RETRY_DELAY:-2}"
   done
   if [ -z "$active" ]; then
-    echo "::error::Cannot read the Docker daemon's registry mirrors, so cannot tell whether the Docker Hub credentials in $docker_config would be sent to one"
+    echo "::error::Cannot read the Docker daemon's registry mirrors, so cannot tell whether Docker Hub credentials would be sent to one"
     exit 1
   fi
   others="$(jq -r --arg m "$mirror" '[.[]? | select(rtrimstr("/") != ($m | rtrimstr("/")))] | join(", ")' <<< "$active" 2> /dev/null)" || others=''
   if [ -n "$others" ]; then
-    echo "::warning::The Docker daemon uses registry mirrors $others, which will be sent the Docker Hub credentials in $docker_config"
+    echo "::warning::The Docker daemon uses registry mirrors $others, which will be sent any Docker Hub credentials"
   fi
   if ! jq -e --arg m "$mirror" 'any(.[]?; rtrimstr("/") == ($m | rtrimstr("/")))' <<< "$active" > /dev/null 2>&1; then
-    echo "Docker Hub credentials may be configured in $docker_config; not configuring a registry mirror, which would be sent them"
+    echo "Docker Hub credentials may be configured ($docker_config or a credential helper); not configuring a registry mirror, which would be sent them"
     exit 0
   fi
-  echo "Docker Hub credentials may be configured in $docker_config; removing registry mirror $mirror, which an earlier run configured"
+  echo "Docker Hub credentials may be configured ($docker_config or a credential helper); removing registry mirror $mirror, which an earlier run configured"
   mode=remove
 fi
 # -n: with no passwordless sudo, fail instead of waiting for a password.

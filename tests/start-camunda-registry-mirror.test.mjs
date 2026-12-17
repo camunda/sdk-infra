@@ -14,6 +14,7 @@ import {
   existsSync,
   mkdirSync,
   statSync,
+  symlinkSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
@@ -71,17 +72,19 @@ echo "$*" >> "${restartLog}"; [ "$(wc -l < "${restartLog}")" -gt "\${STUB_RESTAR
       # The daemon's mirrors are what daemon.json says, unless a test overrides them.
       [ -z "\${STUB_ACTIVE_MIRRORS:-}" ] || { echo "$STUB_ACTIVE_MIRRORS"; exit 0; }
       jq -c '.["registry-mirrors"] // null' "${daemonJson}" 2> /dev/null || echo null
+    elif [[ "$3" == *range* ]]; then printf "%s" "\${STUB_MIRROR_LIST:-}"
     else echo "docker $*"; fi ;;
   *) [ -z "\${STUB_DOCKER_DOWN:-}" ] || exit 1; echo "docker $*" ;;
 esac`,
   );
 });
 
-function run(env = {}) {
-  return spawnSync("bash", [script], {
+function run(env = {}, { cwd, path: PATH } = {}) {
+  return spawnSync("/bin/bash", [script], {
     encoding: "utf8",
+    cwd,
     env: {
-      PATH: `${path.join(dir, "bin")}:${process.env.PATH}`,
+      PATH: PATH ?? `${path.join(dir, "bin")}:${process.env.PATH}`,
       RUNNER_OS: "Linux",
       REGISTRY_MIRROR: MIRROR,
       DOCKER_DAEMON_JSON: daemonJson,
@@ -245,6 +248,55 @@ describe("configure-registry-mirror.sh", () => {
       assert.match(r.stdout, /::warning::.*other\.example/);
       assert.equal(readFileSync(daemonJson, "utf8"), original);
       assert.equal(restarts(), "");
+    });
+  });
+
+  it("treats an installed pass or secretservice helper as Docker Hub credentials", () => {
+    stub("docker-credential-secretservice", "exit 1");
+    const r = run();
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(!existsSync(daemonJson), "daemon.json should not be written");
+  });
+
+  it("resolves a relative DOCKER_CONFIG from the directory it runs in", () => {
+    mkdirSync(path.join(dir, "stack", "cfg"), { recursive: true });
+    writeFileSync(
+      path.join(dir, "stack", "cfg", "config.json"),
+      JSON.stringify({ auths: { "https://index.docker.io/v1/": { auth: "x" } } }),
+    );
+    const r = run({ DOCKER_CONFIG: "./cfg" }, { cwd: path.join(dir, "stack") });
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(!existsSync(daemonJson), "daemon.json should not be written");
+  });
+
+  it("runs in the directory the stack is pulled from", () => {
+    // A relative DOCKER_CONFIG must mean the same config here as for the pulls.
+    const action = readFileSync(path.resolve(path.dirname(script), "action.yml"), "utf8");
+    const step = action.split(/^    - name: /m).find((b) => b.startsWith("Configure Docker Hub registry mirror"));
+    const start = action.split(/^    - name: /m).find((b) => b.startsWith("Start stack"));
+    const dirOf = (b) => /^      working-directory: (.+)$/m.exec(b)?.[1];
+    assert.ok(dirOf(start));
+    assert.equal(dirOf(step), dirOf(start));
+  });
+
+  describe("without jq", () => {
+    // Only the stubs and bash on PATH, so jq is missing.
+    const noJq = () => {
+      mkdirSync(path.join(dir, "shell"));
+      symlinkSync("/bin/bash", path.join(dir, "shell", "bash"));
+      return `${path.join(dir, "bin")}:${path.join(dir, "shell")}`;
+    };
+
+    it("warns and skips the mirror when the daemon has none", () => {
+      const r = run({}, { path: noJq() });
+      assert.equal(r.status, 0, r.stderr);
+      assert.match(r.stdout, /::warning::jq is not installed/);
+    });
+
+    it("fails when the daemon has a mirror it cannot check", () => {
+      const r = run({ STUB_MIRROR_LIST: `${MIRROR}/ ` }, { path: noJq() });
+      assert.equal(r.status, 1);
+      assert.match(r.stdout, /::error::jq is not installed/);
     });
   });
 

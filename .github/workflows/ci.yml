@@ -83,7 +83,8 @@ jobs:
         run: |
           mirrors="$(docker info --format '{{json .RegistryConfig.Mirrors}}')"
           echo "Registry mirrors: $mirrors"
-          if jq -e '(.auths // {}) | has("https://index.docker.io/v1/")' ~/.docker/config.json > /dev/null 2>&1; then
+          if jq -e '(.auths // {}) | has("https://index.docker.io/v1/")' ~/.docker/config.json > /dev/null 2>&1 ||
+            command -v docker-credential-pass > /dev/null || command -v docker-credential-secretservice > /dev/null; then
             jq -e '(. // []) | length == 0' <<< "$mirrors"
           else
             # The daemon reports mirrors with a trailing slash.
