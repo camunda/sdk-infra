@@ -57,6 +57,19 @@ the anonymous allowance, so busy periods fail `docker compose up` with
 action therefore adds `registry-mirror` (Google's Docker Hub pull-through cache
 by default) to `/etc/docker/daemon.json` and restarts the Docker daemon.
 
+- **Anonymous pulls only.** The daemon sends any Docker Hub credentials it is
+  given to every endpoint it tries, mirrors included. So the mirror is
+  skipped when the Docker config (`$DOCKER_CONFIG/config.json`) holds Docker
+  Hub credentials, uses a credential store, or cannot be parsed, and when a
+  `pass` or `secretservice` credential helper is installed (the CLI uses one
+  of those by default when the config has no credentials). GitHub-hosted
+  runners ship with Docker Hub credentials there, so on them the mirror is
+  never used. If an earlier anonymous run on a reused runner left the mirror
+  configured, the action removes it and restarts Docker; if it cannot, the
+  step fails rather than pull through the mirror with the credentials. Other
+  mirrors it did not add are left alone, with a warning. Without `jq` the
+  credentials cannot be checked, so the step fails if the daemon has any
+  mirror and otherwise skips this one.
 - **Docker Hub is still the fallback.** The daemon pulls from Docker Hub
   whenever the mirror does not have an image, so the mirror is never worse than
   pulling directly. Pinned versions (`8.10.0`) are served by the mirror; moving
