@@ -265,8 +265,11 @@ jobs:
             if [[ "$title" =~ ^[[:alnum:]_]*(\(.*\))?!:\  ]]; then
               breaking=true
             fi
-            if [[ "$title" =~ ^([a-z]+)(\(.*\))?(!?): ]]; then
-              type="${BASH_REMATCH[1]}${BASH_REMATCH[3]}"
+            # The `!` comes from the check above: a greedy scope can swallow a `)!:` or
+            # `):` later in the subject and lose it here.
+            if [[ "$title" =~ ^([a-z]+)(\(.*\))?!?: ]]; then
+              type="${BASH_REMATCH[1]}"
+              [ "$breaking" = false ] || type+="!"
             else
               type=""
             fi

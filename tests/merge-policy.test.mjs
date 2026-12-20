@@ -81,6 +81,9 @@ describe('auto-merge merge policy', { skip: !hasYq && 'yq is not installed' }, (
     // The plain type does not imply the breaking one, nor the reverse.
     assert.match(reason({ base: 'main', title: 'feat!: x', policy: 'main: feat\n' }), /`feat!`/);
     assert.match(reason({ base: 'main', title: 'feat: x', policy: 'main: feat!\n' }), /a `feat` pull request/);
+    // A greedy scope must not swallow the `!` when the subject has its own `):`.
+    assert.match(reason({ base: 'main', title: 'feat(gen)!: remove endpoint (obsolete): update client', policy: 'main: feat\n' }),
+      /a `feat!` pull request/);
     // A footer still never merges unattended.
     assert.match(reason({ base: 'main', title: 'feat!: x', body: 'BREAKING CHANGE: y', policy }), /breaking-change footer/);
   });
