@@ -644,3 +644,20 @@ esac
     assert.equal(run('main', 'stable/10').status, 0);
   });
 });
+
+// An auto-merge pass that read a spec-sync PR before publish retitled or pushed it, and
+// queued it after, would merge it under a title that no longer matches its content.
+describe('publish and auto-merge concurrency', { skip: !hasYq && 'yq is not installed' }, () => {
+  it('shares one queued concurrency group with the auto-merge evaluator', () => {
+    const read = (file, job) => JSON.parse(execFileSync('yq', ['-o=json', `.jobs.${job}.concurrency`,
+      path.join(ROOT, '.github/workflows', file)], { encoding: 'utf8' }));
+    const publish = read('sdk-spec-sync.yml', 'publish');
+    const evaluator = read('sdk-agent-auto-merge.yml', 'auto-merge');
+    assert.equal(publish.group, evaluator.group);
+    for (const c of [publish, evaluator]) {
+      // A new run must queue behind a pending one rather than cancel it.
+      assert.equal(c.queue, 'max');
+      assert.equal(c['cancel-in-progress'], false);
+    }
+  });
+});

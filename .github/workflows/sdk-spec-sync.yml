@@ -412,10 +412,16 @@ jobs:
     permissions:
       contents: read
       id-token: write        # Vault JWT for the App key
-    # One publisher at a time per repo: two runs must not update the same PR in turn.
+    # Shares sdk-agent-auto-merge.yml's group, so publishing never overlaps an
+    # auto-merge pass. A pass that read a PR before its retitle or push, and queued it
+    # after, would otherwise merge it under a title that no longer matches its content.
+    # It also keeps two publishers from updating the same PR in turn. `queue: max` lets
+    # every run wait its turn: by default a newly queued run cancels the pending one,
+    # and auto-merge runs on every CI completion.
     concurrency:
-      group: sdk-spec-sync-publish-${{ github.repository }}
+      group: sdk-agent-auto-merge-${{ github.repository }}
       cancel-in-progress: false
+      queue: max
     env:
       BASES: ${{ needs.plan.outputs.bases }}
       SPEC_PATH: ${{ inputs.spec-path }}
@@ -657,13 +663,13 @@ jobs:
             node .sdk-infra/scripts/spec-sync.mjs verify --config "${RUNNER_TEMP}/config.json" \
               --base "origin/${base}" --start "$start" --sha "$sha" || return 1
 
-            # An open PR is described for the new commits and taken out of the auto-merge
-            # queue before they are pushed. A pass of sdk-agent-auto-merge.yml in between
-            # then sees the new title (and, for a breaking change, the hold label), so it can
-            # only re-queue the PR for content its policy allows.
+            # An open PR is taken out of GitHub's auto-merge queue, then described for the
+            # new commits, before they are pushed. No auto-merge pass runs meanwhile (the
+            # job shares its concurrency group); a request GitHub already holds is what
+            # the withdrawals are for.
             if [ -n "$pr" ]; then
-              describe_pr "$base" "$branch" "$sha" "$pr" || return 1
               withdraw_auto_merge "$pr" || return 1
+              describe_pr "$base" "$branch" "$sha" "$pr" || return 1
               git push -q --force-with-lease="refs/heads/${branch}:${lease}" "$REMOTE" "${sha}:refs/heads/${branch}" || return 1
               # Again after the push: an auto-merge pass could have queued the old head
               # with its old message between the withdrawal and the push.

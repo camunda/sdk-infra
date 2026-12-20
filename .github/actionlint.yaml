@@ -14,3 +14,7 @@ paths:
       # is newer than actionlint's hard-coded scope list, so actionlint reports
       # it as unknown. Remove this once actionlint knows the scope.
       - 'unknown permission scope "copilot-requests"'
+      # `concurrency.queue` (GitHub, May 2026) lets more than one run wait in a group
+      # instead of each new one cancelling the pending one. actionlint 1.7.12 predates
+      # it. Remove this once actionlint knows the key.
+      - 'unexpected key "queue" for "concurrency" section'

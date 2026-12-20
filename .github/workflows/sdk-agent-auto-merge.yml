@@ -138,9 +138,12 @@ jobs:
     timeout-minutes: ${{ inputs.timeout-minutes }}
     # Serialised per repo: two passes evaluating the same PR could otherwise queue
     # and withdraw it in either order, and the loser's answer would stick.
+    # sdk-spec-sync.yml publishes in the same group, so no pass reads a spec-sync PR
+    # mid-update. `queue: max` keeps a newly queued run from cancelling a pending one.
     concurrency:
       group: sdk-agent-auto-merge-${{ github.repository }}
       cancel-in-progress: false
+      queue: max
     env:
       AGENT_BRANCH_PREFIX: ${{ inputs.agent-branch-prefix }}
       ALLOWED_PATHS: ${{ inputs.allowed-paths }}
