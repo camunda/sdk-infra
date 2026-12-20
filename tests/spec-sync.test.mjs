@@ -507,6 +507,28 @@ esac
     assert.match(gh, /^pr edit 7 .*--title feat\(gen\): sync upstream spec \(\+1 operation\)/m);
   });
 
+  it('withdraws a queued request around retitling an open PR, so it cannot merge under the old type', () => {
+    const c = setup();
+    unchangedWithOpenPr(c, SPEC({ '/widgets': OP }));
+    const view = JSON.stringify({ title: 'chore(gen): sync upstream spec', body: 'x', autoMergeRequest: { enabledAt: 'now' } });
+    const { res, gh, output } = publish(c, { pr: '7', view });
+    assert.equal(res.status, 0, output);
+    const lines = gh.split('\n');
+    const edit = lines.findIndex((l) => /^pr edit 7 .*--title feat\(gen\)/.test(l));
+    assert.ok(edit > 0, gh);
+    assert.match(lines.slice(0, edit).join('\n'), /^pr merge 7 .*--disable-auto/m);
+    assert.match(lines.slice(edit + 1).join('\n'), /^pr merge 7 .*--disable-auto/m);
+  });
+
+  it('leaves a queued request alone when the title is already current', () => {
+    const c = setup();
+    unchangedWithOpenPr(c, SPEC({ '/widgets': OP }));
+    const first = publish(c, { pr: '7', view: JSON.stringify({ title: 'chore(gen): sync upstream spec', body: 'x' }) });
+    const title = /--title (feat\(gen\): sync upstream spec \(\+1 operation\))/.exec(first.gh)[1];
+    const { gh } = publish(c, { pr: '7', view: JSON.stringify({ title, body: 'x', autoMergeRequest: { enabledAt: 'now' } }) });
+    assert.doesNotMatch(gh, /--disable-auto/);
+  });
+
   it('adds the hold label to a breaking open PR, and leaves a correct one alone', () => {
     const c = setup();
     // The base has /widgets; the branch removes it.

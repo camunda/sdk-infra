@@ -118,16 +118,24 @@ describe('auto-merge merge policy', { skip: !hasYq && 'yq is not installed' }, (
     assert.ok(block, 'stored-message check is in the workflow');
     const check = (autoMergeRequest, policy = POLICY) => {
       const pr = JSON.stringify({ baseRefName: 'stable/10', title: 'chore(gen): sync', body: '', autoMergeRequest });
-      return execFileSync('bash', ['-c', `${fn}\nf() {\n${block[0]}\n}\nprintf '%s' "$1" > /tmp/pr.json\nf`, 'x', pr], {
+      return execFileSync('bash', ['-c', `${fn}\nf() {\n${block[0]}\n}\nprintf '%s' "$1" > /tmp/pr.json\npr=7 f`, 'x', pr], {
         encoding: 'utf8', env: { ...process.env, MERGE_POLICY: policy, MERGE_METHOD: 'squash' },
       });
     };
-    assert.match(check({ mergeMethod: 'SQUASH', commitHeadline: 'feat(gen): sync', commitBody: '' }), /queued commit message .*`feat`/);
+    // A headline queued before the title changed is withdrawn, so it is re-queued
+    // under the current title rather than merging under its old type.
+    assert.match(check({ mergeMethod: 'SQUASH', commitHeadline: 'feat(gen): sync', commitBody: '' }),
+      /queued headline `feat\(gen\): sync` no longer matches the title/);
+    assert.match(check({ mergeMethod: 'SQUASH', commitHeadline: 'chore(gen): sync', commitBody: '' }, ''), /^$/);
+    assert.equal(check({ mergeMethod: 'SQUASH', commitHeadline: 'chore(gen): sync (#7)', commitBody: '' }), '');
+    assert.match(check({ mergeMethod: 'SQUASH', commitHeadline: '', commitBody: '' }), /queued headline `` no longer matches/);
+    // A merge commit's headline is never the title; only squash headlines are compared.
+    assert.doesNotMatch(check({ mergeMethod: 'MERGE', commitHeadline: 'Merge pull request #7', commitBody: '' }, ''), /queued headline/);
     assert.match(check({ mergeMethod: 'SQUASH', commitHeadline: 'chore(gen): sync', commitBody: 'BREAKING CHANGE: x' }), /breaking-change footer/);
     assert.equal(check({ mergeMethod: 'SQUASH', commitHeadline: 'chore(gen): sync', commitBody: '' }), '');
     assert.equal(check(null), '');
     // Without a policy a breaking change is still never merged unattended.
-    assert.match(check({ mergeMethod: 'SQUASH', commitHeadline: 'chore: x', commitBody: 'BREAKING CHANGE: x' }, ''), /breaking-change footer/);
+    assert.match(check({ mergeMethod: 'SQUASH', commitHeadline: 'chore(gen): sync', commitBody: 'BREAKING CHANGE: x' }, ''), /breaking-change footer/);
   });
 
   it('queues auto-merge pinned to the head commit it judged', () => {

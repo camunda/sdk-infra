@@ -331,6 +331,18 @@ jobs:
             # merge what the PR's title and description would not allow. Without a policy
             # this still catches a breaking change, which never merges unattended.
             if jq -e '.autoMergeRequest' /tmp/pr.json >/dev/null; then
+              # A squash request keeps the headline it was queued with when the title
+              # changes later, e.g. when spec sync reclassifies the PR. Withdraw it so the
+              # next pass re-queues it under the current title.
+              local headline title
+              headline="$(jq -r '.autoMergeRequest.commitHeadline // ""' /tmp/pr.json)"
+              title="$(jq -r .title /tmp/pr.json)"
+              if [ "$(jq -r '.autoMergeRequest.mergeMethod // "" | ascii_upcase' /tmp/pr.json)" = "SQUASH" ] \
+                  && [ "$headline" != "$title" ] && [ "$headline" != "${title} (#${pr})" ]; then
+                # shellcheck disable=SC2016  # the backticks are markdown, not substitution
+                printf 'its queued headline `%s` no longer matches the title' "$headline"
+                return
+              fi
               policy="$(policy_reason "$(jq -r .baseRefName /tmp/pr.json)" \
                 "$(jq -r '.autoMergeRequest.commitHeadline // ""' /tmp/pr.json)" \
                 "$(jq -r '.autoMergeRequest.commitBody // ""' /tmp/pr.json)" \

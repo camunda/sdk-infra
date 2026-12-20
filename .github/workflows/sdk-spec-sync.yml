@@ -554,8 +554,14 @@ jobs:
             else
               gh pr view "$pr" --repo "$GITHUB_REPOSITORY" --json title,body > "${RUNNER_TEMP}/current.json" || return 1
               current="$(jq -r .body "${RUNNER_TEMP}/current.json")"
-              if [ "$(jq -r .title "${RUNNER_TEMP}/current.json")" != "$title" ] \
-                  || { [ -n "$summary_body" ] && [ "${current#"$summary_body"}" = "$current" ]; }; then
+              if [ "$(jq -r .title "${RUNNER_TEMP}/current.json")" != "$title" ]; then
+                # A queued squash request keeps the headline it was queued with, so a
+                # retitled PR would merge under its old type. Withdraw it on both sides of
+                # the edit; the evaluator re-queues it with the new title if that may merge.
+                withdraw_auto_merge "$pr" || return 1
+                gh pr edit "$pr" --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body" || return 1
+                withdraw_auto_merge "$pr" || return 1
+              elif [ -n "$summary_body" ] && [ "${current#"$summary_body"}" = "$current" ]; then
                 gh pr edit "$pr" --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body" || return 1
               fi
             fi
