@@ -620,6 +620,67 @@ esac
     assert.ok(after.includes(sha), gh);
   });
 
+  // An open PR whose update changes its title: between the edit and the push it pairs the
+  // new title with the old head, so the hold label covers that window.
+  function pushToOpenPr(c, { newSpec, files, labels = [], breaking = '', withWidgets = false }) {
+    const main = c.git(c.work, 'rev-parse', 'origin/main');
+    let from = main;
+    if (withWidgets) {
+      c.git(c.work, 'checkout', '-q', '-B', 'base2', main);
+      writeFileSync(path.join(c.work, 'external-spec/bundled/rest-api.bundle.json'), SPEC({ '/widgets': OP }));
+      c.git(c.work, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qam', 'base has widgets');
+      c.git(c.work, 'push', '-q', 'origin', 'HEAD:main');
+      from = c.git(c.work, 'rev-parse', 'HEAD');
+    }
+    const prHead = result(c, { from, files: { 'src/gen/a.ts': '2' } });
+    c.git(c.work, 'push', '-q', 'origin', `${prHead}:refs/heads/spec-sync/main`);
+    const sha = result(c, { from: prHead, files: files ?? { 'external-spec/bundled/rest-api.bundle.json': newSpec }, lease: prHead });
+    const view = JSON.stringify({ title: 'chore(gen): sync upstream spec', body: 'x', labels: labels.map((name) => ({ name })) });
+    const out = publish(c, { pr: '7', view, breaking });
+    assert.equal(out.res.status, 0, out.output);
+    const lines = out.gh.split('\n');
+    const index = (re) => { const i = lines.findIndex((l) => re.test(l)); assert.ok(i >= 0, `${re} in\n${out.gh}`); return i; };
+    const head = (i) => lines[i].split(' @')[1];
+    return { ...out, prHead, sha, lines, index, head };
+  }
+
+  it('holds an open PR from before its retitle until the new head is pushed', () => {
+    const r = pushToOpenPr(setup(), { newSpec: SPEC({ '/widgets': OP }) });
+    const hold = r.index(/^pr edit 7 --repo o\/r --add-label agent-hold/);
+    const edit = r.index(/^pr edit 7 .*--title feat\(gen\)/);
+    const release = r.index(/^pr edit 7 --repo o\/r --remove-label agent-hold/);
+    assert.ok(hold < edit && edit < release, r.gh);
+    assert.equal(r.head(hold), r.prHead);
+    assert.equal(r.head(release), r.sha);
+  });
+
+  it('does not touch the hold label when the update keeps the title', () => {
+    const c = setup();
+    const r = pushToOpenPr(c, { files: { 'src/gen/a.ts': '3' } });
+    assert.doesNotMatch(r.gh, /agent-hold/);
+  });
+
+  it('leaves a hold label it did not add', () => {
+    const r = pushToOpenPr(setup(), { newSpec: SPEC({ '/widgets': OP }), labels: ['agent-hold'] });
+    assert.doesNotMatch(r.gh, /--add-label agent-hold|--remove-label/);
+  });
+
+  it('holds a breaking update on a breaking-branches base until it is pushed and approved', () => {
+    const r = pushToOpenPr(setup(), { newSpec: SPEC({}), withWidgets: true, breaking: 'main' });
+    const hold = r.index(/^pr edit 7 --repo o\/r --add-label agent-hold/);
+    const approve = r.index(/^pr edit 7 --repo o\/r --add-label breaking-change-approved/);
+    const release = r.index(/^pr edit 7 --repo o\/r --remove-label agent-hold/);
+    assert.ok(hold < approve && approve < release, r.gh);
+    assert.equal(r.head(approve), r.prHead);
+    assert.equal(r.head(release), r.sha);
+  });
+
+  it('keeps the hold on a breaking update outside breaking-branches', () => {
+    const r = pushToOpenPr(setup(), { newSpec: SPEC({}), withWidgets: true });
+    assert.match(r.gh, /--add-label agent-hold/);
+    assert.doesNotMatch(r.gh, /--remove-label/);
+  });
+
   it('refuses to publish when an empty branch prefix makes the sync branch the base', () => {
     const c = setup();
     const main = c.git(c.work, 'rev-parse', 'origin/main');
