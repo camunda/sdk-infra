@@ -521,10 +521,9 @@ jobs:
           # base in BREAKING_BRANCHES. Classified here, from
           # the branch, rather than taken from the refresh job. Edits only what differs,
           # so a reconcile run on an unchanged branch is a no-op. Sets DESCRIBED_PR,
-          # DESCRIBED_KIND and DESCRIBED_TITLE. With `classify` as $5 it only sets the
-          # last two and changes nothing.
+          # DESCRIBED_KIND and DESCRIBED_TITLE.
           describe_pr() {
-            local base=$1 branch=$2 sha=$3 pr=$4 mode=${5:-} kind title summary_body body current fork
+            local base=$1 branch=$2 sha=$3 pr=$4 kind title summary_body body current fork
             # Against the merge base, not the base's tip: a base that moved since the refresh
             # would otherwise show its new operations as removed by this PR.
             fork="$(git merge-base "origin/${base}" "$sha")" || return 1
@@ -542,10 +541,6 @@ jobs:
                 || { [ "$kind" != "breaking" ] && [[ "$title" == *'!:'* ]]; }; then
               echo "::error::${base}: the ${kind} PR title '${title}' does not match its classification; not publishing it."
               return 1
-            fi
-            if [ "$mode" = "classify" ]; then
-              DESCRIBED_KIND=$kind DESCRIBED_TITLE=$title
-              return 0
             fi
             body="$(printf '%s\n\n%s\n' "$summary_body" "Synced from upstream by the Spec sync workflow (${RUN_URL}).")"
             if [ "$kind" = "breaking" ] && breaking_allowed "$base"; then
@@ -663,36 +658,16 @@ jobs:
               --base "origin/${base}" --start "$start" --sha "$sha" || return 1
 
             # An open PR is described for the new commits and taken out of the auto-merge
-            # queue before they are pushed. Between the description and the push, the PR
-            # pairs the new title or approval with the old head, which an auto-merge pass
-            # could queue and GitHub merge at once. When the description changes either,
-            # the hold label covers that window: every snapshot the evaluator takes is
-            # then the old title with the old head, or held. It is removed afterwards
-            # only if this run added it and the result does not need it; a run that fails
-            # part way leaves it, so a person checks the PR.
+            # queue before they are pushed. A pass of sdk-agent-auto-merge.yml in between
+            # then sees the new title (and, for a breaking change, the hold label), so it can
+            # only re-queue the PR for content its policy allows.
             if [ -n "$pr" ]; then
-              local held_here=false labels
-              describe_pr "$base" "$branch" "$sha" "$pr" classify || return 1
-              gh pr view "$pr" --repo "$GITHUB_REPOSITORY" --json title,labels > "${RUNNER_TEMP}/current.json" || return 1
-              labels="$(jq -r '(.labels // [])[].name' "${RUNNER_TEMP}/current.json")"
-              if ! grep -qxF "$HOLD_LABEL" <<< "$labels" \
-                  && { [ "$(jq -r .title "${RUNNER_TEMP}/current.json")" != "$DESCRIBED_TITLE" ] \
-                    || { [ "$DESCRIBED_KIND" = "breaking" ] && breaking_allowed "$base" \
-                      && ! grep -qxF breaking-change-approved <<< "$labels"; }; }; then
-                gh label create "$HOLD_LABEL" --repo "$GITHUB_REPOSITORY" --color B60205 \
-                  --description "Never auto-merged" 2>/dev/null || true
-                gh pr edit "$pr" --repo "$GITHUB_REPOSITORY" --add-label "$HOLD_LABEL" || return 1
-                held_here=true
-              fi
-              withdraw_auto_merge "$pr" || return 1
               describe_pr "$base" "$branch" "$sha" "$pr" || return 1
+              withdraw_auto_merge "$pr" || return 1
               git push -q --force-with-lease="refs/heads/${branch}:${lease}" "$REMOTE" "${sha}:refs/heads/${branch}" || return 1
               # Again after the push: an auto-merge pass could have queued the old head
               # with its old message between the withdrawal and the push.
               withdraw_auto_merge "$pr" || return 1
-              if [ "$held_here" = true ] && { [ "$DESCRIBED_KIND" != "breaking" ] || breaking_allowed "$base"; }; then
-                gh pr edit "$pr" --repo "$GITHUB_REPOSITORY" --remove-label "$HOLD_LABEL" || return 1
-              fi
             else
               git push -q --force-with-lease="refs/heads/${branch}:${lease}" "$REMOTE" "${sha}:refs/heads/${branch}" || return 1
               describe_pr "$base" "$branch" "$sha" "$pr" || return 1
