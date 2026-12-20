@@ -84,9 +84,11 @@ on:
           matches the PR's base applies, e.g. `stable/*: chore fix` and
           `main: chore fix feat`. The type is read from the PR title, which becomes the
           squash commit and decides the release. A base no rule matches is unrestricted;
-          empty disables the check. A breaking change (`!` in the title, which releases a
-          major) is never merged unattended either way; neither is a PR whose description
-          carries a breaking-change footer, which python-semantic-release still reads.
+          empty disables the check. A breaking change (`!` in the title) merges unattended
+          only where a rule lists it with its `!`, e.g. `main: chore fix feat feat!` for a
+          prerelease branch, whose next release stays on the same major line; otherwise
+          it never does. A PR whose description carries a breaking-change footer, which
+          python-semantic-release still reads, never merges unattended.
           Requires merge-method `squash`: with any other method no PR qualifies, and one
           already queued is withdrawn.
         required: false
@@ -257,13 +259,14 @@ jobs:
               return
             fi
             # The release config's breakingHeaderPattern, /^(\w*)(?:\((.*)\))?!: (.*)$/, in
-            # ERE: any scope, nested parentheses included.
+            # ERE: any scope, nested parentheses included. A breaking title must be listed
+            # with its `!` by the rule for the base.
+            local breaking=false
             if [[ "$title" =~ ^[[:alnum:]_]*(\(.*\))?!:\  ]]; then
-              printf 'its title marks a breaking change'
-              return
+              breaking=true
             fi
-            if [[ "$title" =~ ^([a-z]+)(\(.*\))?: ]]; then
-              type="${BASH_REMATCH[1]}"
+            if [[ "$title" =~ ^([a-z]+)(\(.*\))?(!?): ]]; then
+              type="${BASH_REMATCH[1]}${BASH_REMATCH[3]}"
             else
               type=""
             fi
@@ -284,6 +287,10 @@ jobs:
               fi
               return
             done <<< "$MERGE_POLICY"
+            # No rule covers the base: unrestricted, except for a breaking change.
+            if [ "$breaking" = true ]; then
+              printf 'its title marks a breaking change'
+            fi
           }
 
           # Returns the blocking reason on stdout, or nothing when the PR qualifies.

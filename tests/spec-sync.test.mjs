@@ -305,6 +305,44 @@ describe('sdk-spec-sync.yml refresh step', { skip: !hasYq && 'yq is not installe
     r.cleanup();
   });
 
+  // A branch whose last sync matches upstream, and a base that has moved on since.
+  function movedBase({ mainFiles }) {
+    const r = repoWithOrigin();
+    r.git('checkout', '-q', '-b', 'spec-sync/main');
+    const start = r.commit('previous sync', {
+      'external-spec/bundled/rest-api.bundle.json': '{"v":2}',
+      'src/gen/spec.json': '{"v":2}',
+    });
+    r.git('checkout', '-q', 'main');
+    r.commit('main moves', mainFiles);
+    r.git('update-ref', 'refs/remotes/origin/main', 'main');
+    return { r, start };
+  }
+
+  it('leaves the branch alone when merging the moved base is all there is to push', () => {
+    const { r, start } = movedBase({ mainFiles: { 'src/hand.ts': 'h2' } });
+    const { res, status } = run(r, { start, upstream: '{"v":2}' });
+    assert.equal(status.status, 'unchanged', res.stdout + res.stderr);
+    assert.equal(r.git('rev-parse', 'HEAD'), start);
+    r.cleanup();
+  });
+
+  it('pushes a merge of the moved base that had to resolve a conflict', () => {
+    const { r, start } = movedBase({ mainFiles: { 'src/gen/spec.json': '{"v":1,"main":true}' } });
+    const { res, status } = run(r, { start, upstream: '{"v":2}', regenerate: 'true' });
+    assert.equal(status.status, 'changed', res.stdout + res.stderr);
+    assert.equal(r.git('rev-parse', `${status.sha}^1`), start);
+    r.cleanup();
+  });
+
+  it('pushes a merge of the moved base when regeneration changes the merged code', () => {
+    const { r, start } = movedBase({ mainFiles: { 'src/hand.ts': 'h2' } });
+    const { res, status } = run(r, { start, upstream: '{"v":2}', regenerate: 'echo regenerated > src/gen/b.ts' });
+    assert.equal(status.status, 'changed', res.stdout + res.stderr);
+    assert.equal(r.git('show', `${status.sha}:src/gen/b.ts`), 'regenerated');
+    r.cleanup();
+  });
+
   it('stops on a merge conflict in a hand-written file', () => {
     const r = repoWithOrigin();
     r.git('checkout', '-q', '-b', 'spec-sync/main');
@@ -391,7 +429,7 @@ esac
     return sha;
   }
 
-  function publish(c, { pr = '', view = '', prefix = 'spec-sync/' } = {}) {
+  function publish(c, { pr = '', view = '', prefix = 'spec-sync/', breaking = '' } = {}) {
     const log = path.join(c.dir, 'gh.log');
     writeFileSync(log, '');
     const res = spawnSync('bash', ['-c', publishScript], {
@@ -403,7 +441,7 @@ esac
         GH_STUB_LOG: log, GH_STUB_PR: pr, GH_STUB_VIEW: view, GH_STUB_REMOTE: c.remote, GH_TOKEN: 'tok', APP_TOKEN: 'tok',
         GITHUB_REPOSITORY: 'o/r', GITHUB_REPOSITORY_OWNER: 'o', GITHUB_STEP_SUMMARY: path.join(c.dir, 'summary.md'),
         RUNNER_TEMP: c.dir, BASES: '["main"]', PREFIX: prefix, SPEC_PATH: 'external-spec/bundled/rest-api.bundle.json',
-        HOLD_LABEL: 'agent-hold', RUN_URL: 'https://example.invalid/run',
+        HOLD_LABEL: 'agent-hold', BREAKING_BRANCHES: breaking, RUN_URL: 'https://example.invalid/run',
         GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: `url.${c.remote}.insteadOf`, GIT_CONFIG_VALUE_0: 'https://x-access-token:tok@github.com/o/r.git',
       },
     });
@@ -496,6 +534,41 @@ esac
     assert.equal(res.status, 0, output);
     assert.doesNotMatch(gh, /--title/);
     assert.match(gh, /--add-label agent-hold/);
+  });
+
+  it('approves rather than holds a breaking open PR on a base in breaking-branches', () => {
+    const c = setup();
+    const main = c.git(c.work, 'rev-parse', 'origin/main');
+    c.git(c.work, 'checkout', '-q', '-B', 'base2', main);
+    writeFileSync(path.join(c.work, 'external-spec/bundled/rest-api.bundle.json'), SPEC({ '/widgets': OP }));
+    c.git(c.work, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qam', 'base has widgets');
+    c.git(c.work, 'push', '-q', 'origin', 'HEAD:main');
+    c.git(c.pub, 'fetch', '-q', 'origin');
+    unchangedWithOpenPr(c, SPEC({}));
+    const view = JSON.stringify({ title: 'feat(gen)!: sync upstream spec', body: 'Breaking:\n- GET /widgets: operation removed\n\nSynced' });
+    const allowed = publish(c, { pr: '7', view, breaking: 'stable/*\n  main  \n' });
+    assert.equal(allowed.res.status, 0, allowed.output);
+    assert.match(allowed.gh, /--add-label breaking-change-approved/);
+    assert.doesNotMatch(allowed.gh, /agent-hold/);
+    // A base the globs do not match is still held.
+    const held = publish(c, { pr: '7', view, breaking: 'stable/*\n' });
+    assert.match(held.gh, /--add-label agent-hold/);
+    assert.doesNotMatch(held.gh, /breaking-change-approved/);
+  });
+
+  it('notes the approval in the description of a breaking PR it opens on a breaking-branches base', () => {
+    const c = setup();
+    const main = c.git(c.work, 'rev-parse', 'origin/main');
+    c.git(c.work, 'checkout', '-q', '-B', 'base2', main);
+    writeFileSync(path.join(c.work, 'external-spec/bundled/rest-api.bundle.json'), SPEC({ '/widgets': OP }));
+    c.git(c.work, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qam', 'base has widgets');
+    c.git(c.work, 'push', '-q', 'origin', 'HEAD:main');
+    const base = c.git(c.work, 'rev-parse', 'HEAD');
+    result(c, { from: base, files: { 'external-spec/bundled/rest-api.bundle.json': SPEC({}) } });
+    const { res, gh, output } = publish(c, { breaking: 'main' });
+    assert.equal(res.status, 0, output);
+    assert.match(gh, /^pr create .*--title feat\(gen\)!: sync upstream spec.*accepted on `main`/m);
+    assert.match(gh, /^pr edit 7 --repo o\/r --add-label breaking-change-approved/m);
   });
 
   it('classifies against the merge base, so operations the base gained meanwhile do not read as removed', () => {

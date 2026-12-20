@@ -61,10 +61,28 @@ describe('auto-merge merge policy', { skip: !hasYq && 'yq is not installed' }, (
     assert.equal(reason({ base: 'stable/10', title: 'fix(api(v2)): keep endpoint' }), '');
   });
 
-  it('never merges a breaking change, whatever the policy', () => {
-    assert.match(reason({ base: 'main', title: 'feat(gen)!: sync upstream spec' }), /title marks a breaking change/);
+  it('holds a breaking change unless the rule for its base lists the type with `!`', () => {
+    assert.match(reason({ base: 'main', title: 'feat(gen)!: sync upstream spec' }),
+      /a `feat!` pull request into `main` needs a human \(allowed there: chore fix feat\)/);
+    // No policy, or no rule for the base: still never unattended.
+    assert.match(reason({ base: 'main', title: 'feat(gen)!: sync upstream spec', policy: '' }), /title marks a breaking change/);
+    assert.match(reason({ base: 'next', title: 'feat!: x' }), /title marks a breaking change/);
     const body = 'Breaking:\n- GET /x: operation removed\n\nBREAKING CHANGE: the upstream spec removes 1 part(s).';
     assert.match(reason({ base: 'main', title: 'feat(gen): sync upstream spec', body, policy: '' }), /breaking-change footer/);
+  });
+
+  it('lets a breaking change merge where its rule lists the type with `!`', () => {
+    const policy = 'stable/*: chore fix\nmain: chore fix feat feat!\n';
+    assert.equal(reason({ base: 'main', title: 'feat(gen)!: sync upstream spec', policy }), '');
+    assert.equal(reason({ base: 'main', title: 'feat!: x', policy }), '');
+    // Only the listed type, and only on its base.
+    assert.match(reason({ base: 'main', title: 'fix(gen)!: x', policy }), /a `fix!` pull request into `main` needs a human/);
+    assert.match(reason({ base: 'stable/10', title: 'feat(gen)!: sync upstream spec', policy }), /a `feat!` pull request into `stable\/10`/);
+    // The plain type does not imply the breaking one, nor the reverse.
+    assert.match(reason({ base: 'main', title: 'feat!: x', policy: 'main: feat\n' }), /`feat!`/);
+    assert.match(reason({ base: 'main', title: 'feat: x', policy: 'main: feat!\n' }), /a `feat` pull request/);
+    // A footer still never merges unattended.
+    assert.match(reason({ base: 'main', title: 'feat!: x', body: 'BREAKING CHANGE: y', policy }), /breaking-change footer/);
   });
 
   it('needs squash merges when a policy is set, since other methods keep every commit', () => {
