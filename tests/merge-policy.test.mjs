@@ -61,10 +61,31 @@ describe('auto-merge merge policy', { skip: !hasYq && 'yq is not installed' }, (
     assert.equal(reason({ base: 'stable/10', title: 'fix(api(v2)): keep endpoint' }), '');
   });
 
-  it('never merges a breaking change, whatever the policy', () => {
-    assert.match(reason({ base: 'main', title: 'feat(gen)!: sync upstream spec' }), /title marks a breaking change/);
+  it('holds a breaking change unless the rule for its base lists the type with `!`', () => {
+    assert.match(reason({ base: 'main', title: 'feat(gen)!: sync upstream spec' }),
+      /a `feat!` pull request into `main` needs a human \(allowed there: chore fix feat\)/);
+    // No policy, or no rule for the base: still never unattended.
+    assert.match(reason({ base: 'main', title: 'feat(gen)!: sync upstream spec', policy: '' }), /title marks a breaking change/);
+    assert.match(reason({ base: 'next', title: 'feat!: x' }), /title marks a breaking change/);
     const body = 'Breaking:\n- GET /x: operation removed\n\nBREAKING CHANGE: the upstream spec removes 1 part(s).';
     assert.match(reason({ base: 'main', title: 'feat(gen): sync upstream spec', body, policy: '' }), /breaking-change footer/);
+  });
+
+  it('lets a breaking change merge where its rule lists the type with `!`', () => {
+    const policy = 'stable/*: chore fix\nmain: chore fix feat feat!\n';
+    assert.equal(reason({ base: 'main', title: 'feat(gen)!: sync upstream spec', policy }), '');
+    assert.equal(reason({ base: 'main', title: 'feat!: x', policy }), '');
+    // Only the listed type, and only on its base.
+    assert.match(reason({ base: 'main', title: 'fix(gen)!: x', policy }), /a `fix!` pull request into `main` needs a human/);
+    assert.match(reason({ base: 'stable/10', title: 'feat(gen)!: sync upstream spec', policy }), /a `feat!` pull request into `stable\/10`/);
+    // The plain type does not imply the breaking one, nor the reverse.
+    assert.match(reason({ base: 'main', title: 'feat!: x', policy: 'main: feat\n' }), /`feat!`/);
+    assert.match(reason({ base: 'main', title: 'feat: x', policy: 'main: feat!\n' }), /a `feat` pull request/);
+    // A greedy scope must not swallow the `!` when the subject has its own `):`.
+    assert.match(reason({ base: 'main', title: 'feat(gen)!: remove endpoint (obsolete): update client', policy: 'main: feat\n' }),
+      /a `feat!` pull request/);
+    // A footer still never merges unattended.
+    assert.match(reason({ base: 'main', title: 'feat!: x', body: 'BREAKING CHANGE: y', policy }), /breaking-change footer/);
   });
 
   it('needs squash merges when a policy is set, since other methods keep every commit', () => {
@@ -97,16 +118,24 @@ describe('auto-merge merge policy', { skip: !hasYq && 'yq is not installed' }, (
     assert.ok(block, 'stored-message check is in the workflow');
     const check = (autoMergeRequest, policy = POLICY) => {
       const pr = JSON.stringify({ baseRefName: 'stable/10', title: 'chore(gen): sync', body: '', autoMergeRequest });
-      return execFileSync('bash', ['-c', `${fn}\nf() {\n${block[0]}\n}\nprintf '%s' "$1" > /tmp/pr.json\nf`, 'x', pr], {
+      return execFileSync('bash', ['-c', `${fn}\nf() {\n${block[0]}\n}\nprintf '%s' "$1" > /tmp/pr.json\npr=7 f`, 'x', pr], {
         encoding: 'utf8', env: { ...process.env, MERGE_POLICY: policy, MERGE_METHOD: 'squash' },
       });
     };
-    assert.match(check({ mergeMethod: 'SQUASH', commitHeadline: 'feat(gen): sync', commitBody: '' }), /queued commit message .*`feat`/);
+    // A headline queued before the title changed is withdrawn, so it is re-queued
+    // under the current title rather than merging under its old type.
+    assert.match(check({ mergeMethod: 'SQUASH', commitHeadline: 'feat(gen): sync', commitBody: '' }),
+      /queued headline `feat\(gen\): sync` no longer matches the title/);
+    assert.match(check({ mergeMethod: 'SQUASH', commitHeadline: 'chore(gen): sync', commitBody: '' }, ''), /^$/);
+    assert.equal(check({ mergeMethod: 'SQUASH', commitHeadline: 'chore(gen): sync (#7)', commitBody: '' }), '');
+    assert.match(check({ mergeMethod: 'SQUASH', commitHeadline: '', commitBody: '' }), /queued headline `` no longer matches/);
+    // A merge commit's headline is never the title; only squash headlines are compared.
+    assert.doesNotMatch(check({ mergeMethod: 'MERGE', commitHeadline: 'Merge pull request #7', commitBody: '' }, ''), /queued headline/);
     assert.match(check({ mergeMethod: 'SQUASH', commitHeadline: 'chore(gen): sync', commitBody: 'BREAKING CHANGE: x' }), /breaking-change footer/);
     assert.equal(check({ mergeMethod: 'SQUASH', commitHeadline: 'chore(gen): sync', commitBody: '' }), '');
     assert.equal(check(null), '');
     // Without a policy a breaking change is still never merged unattended.
-    assert.match(check({ mergeMethod: 'SQUASH', commitHeadline: 'chore: x', commitBody: 'BREAKING CHANGE: x' }, ''), /breaking-change footer/);
+    assert.match(check({ mergeMethod: 'SQUASH', commitHeadline: 'chore(gen): sync', commitBody: 'BREAKING CHANGE: x' }, ''), /breaking-change footer/);
   });
 
   it('queues auto-merge pinned to the head commit it judged', () => {
