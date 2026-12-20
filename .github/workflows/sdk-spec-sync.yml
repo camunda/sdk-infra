@@ -10,7 +10,8 @@
 #   chore(gen)  documentation only (no release)
 #   fix(gen)    other changes                       (patch)
 #   feat(gen)   additions                           (minor)
-#   feat(gen)!  breaking changes                    (major); the PR is held for a human
+#   feat(gen)!  breaking changes                    (major); the PR is held for a human,
+#               except on `breaking-branches`, where it is approved instead
 # The squash commit must take the PR title (repo setting: default commit message
 # "Default to pull request title"), or the title never reaches the release.
 #
@@ -26,7 +27,10 @@
 #                          committed spec), shared with sdk-backport.yml
 #
 # The branch is only ever appended to: a moved base is merged in, never rebased, so
-# commits the follow-up agent or a person added survive. `refresh` runs the repo's
+# commits the follow-up agent or a person added survive. Each such merge is pushed even
+# when it brings nothing else: the SDK repos neither require up-to-date branches nor use
+# a merge queue, so that push is what runs PR CI against the current base before the PR
+# auto-merges. `refresh` runs the repo's
 # generator with read-only access and no secrets; `publish` holds the App token, runs
 # nothing from the repo, and pushes only a fast-forward whose new commits change generated
 # or spec paths (a merge must otherwise equal git's clean merge of its two parents). When
@@ -101,6 +105,16 @@ on:
         description: 'Label that keeps a PR out of auto-merge; set on breaking spec changes.'
         required: false
         default: 'agent-hold'
+        type: string
+      breaking-branches:
+        description: >-
+          Newline-separated base-branch globs where a breaking spec change is accepted,
+          typically `main`: a prerelease branch, whose next release stays on its major
+          line. There a breaking PR gets the `breaking-change-approved` label, which the
+          breaking-change guard reads, instead of the hold label. For it to merge
+          unattended, the auto-merge policy must also list `feat!` for the base.
+        required: false
+        default: ''
         type: string
       sdk-infra-ref:
         description: 'Ref of camunda/sdk-infra to load shared actions and scripts from.'
@@ -398,14 +412,21 @@ jobs:
     permissions:
       contents: read
       id-token: write        # Vault JWT for the App key
-    # One publisher at a time per repo: two runs must not update the same PR in turn.
+    # Shares sdk-agent-auto-merge.yml's group, so publishing never overlaps an
+    # auto-merge pass. A pass that read a PR before its retitle or push, and queued it
+    # after, would otherwise merge it under a title that no longer matches its content.
+    # It also keeps two publishers from updating the same PR in turn. `queue: max` lets
+    # every run wait its turn: by default a newly queued run cancels the pending one,
+    # and auto-merge runs on every CI completion.
     concurrency:
-      group: sdk-spec-sync-publish-${{ github.repository }}
+      group: sdk-agent-auto-merge-${{ github.repository }}
       cancel-in-progress: false
+      queue: max
     env:
       BASES: ${{ needs.plan.outputs.bases }}
       SPEC_PATH: ${{ inputs.spec-path }}
       HOLD_LABEL: ${{ inputs.hold-label }}
+      BREAKING_BRANCHES: ${{ inputs.breaking-branches }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -488,8 +509,22 @@ jobs:
               --backport "${RUNNER_TEMP}/backport.json" > "${RUNNER_TEMP}/config.json"
           }
 
+          # Whether base $1 matches a glob in BREAKING_BRANCHES.
+          breaking_allowed() {
+            local glob
+            while IFS= read -r glob; do
+              glob="${glob#"${glob%%[![:space:]]*}"}"
+              glob="${glob%"${glob##*[![:space:]]}"}"
+              [ -n "$glob" ] || continue
+              # shellcheck disable=SC2053  # the glob is matched as a glob
+              [[ "$1" == $glob ]] && return 0
+            done <<< "$BREAKING_BRANCHES"
+            return 1
+          }
+
           # Titles PR $4 (opened from $2 when empty) from the spec diff between $1 and
-          # commit $3, and sets the hold label on a breaking change. Classified here, from
+          # commit $3, and on a breaking change sets the hold label, or approves it on a
+          # base in BREAKING_BRANCHES. Classified here, from
           # the branch, rather than taken from the refresh job. Edits only what differs,
           # so a reconcile run on an unchanged branch is a no-op. Sets DESCRIBED_PR,
           # DESCRIBED_KIND and DESCRIBED_TITLE.
@@ -514,6 +549,10 @@ jobs:
               return 1
             fi
             body="$(printf '%s\n\n%s\n' "$summary_body" "Synced from upstream by the Spec sync workflow (${RUN_URL}).")"
+            if [ "$kind" = "breaking" ] && breaking_allowed "$base"; then
+              # shellcheck disable=SC2016 # the backticks are Markdown
+              body="$(printf '%s\n%s\n' "$body" "Breaking spec changes are accepted on \`${base}\` (the caller's \`breaking-branches\`), so this PR carries \`breaking-change-approved\` instead of being held.")"
+            fi
 
             if [ -z "$pr" ]; then
               url="$(gh pr create --repo "$GITHUB_REPOSITORY" --base "$base" --head "$branch" --title "$title" --body "$body")" || return 1
@@ -521,12 +560,26 @@ jobs:
             else
               gh pr view "$pr" --repo "$GITHUB_REPOSITORY" --json title,body > "${RUNNER_TEMP}/current.json" || return 1
               current="$(jq -r .body "${RUNNER_TEMP}/current.json")"
-              if [ "$(jq -r .title "${RUNNER_TEMP}/current.json")" != "$title" ] \
-                  || { [ -n "$summary_body" ] && [ "${current#"$summary_body"}" = "$current" ]; }; then
+              if [ "$(jq -r .title "${RUNNER_TEMP}/current.json")" != "$title" ]; then
+                # A queued squash request keeps the headline it was queued with, so a
+                # retitled PR would merge under its old type. Withdraw it on both sides of
+                # the edit; the evaluator re-queues it with the new title if that may merge.
+                withdraw_auto_merge "$pr" || return 1
+                gh pr edit "$pr" --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body" || return 1
+                withdraw_auto_merge "$pr" || return 1
+              elif [ -n "$summary_body" ] && [ "${current#"$summary_body"}" = "$current" ]; then
                 gh pr edit "$pr" --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body" || return 1
               fi
+              # Even with the title already right (a person retitled it), GitHub may hold
+              # a request queued under the old one, which the labels below could let merge.
+              withdraw_stale_auto_merge "$pr" "$title" || return 1
             fi
-            if [ "$kind" = "breaking" ]; then
+            if [ "$kind" = "breaking" ] && breaking_allowed "$base"; then
+              # The breaking-change guard reads this label, and re-runs when it is added.
+              gh label create breaking-change-approved --repo "$GITHUB_REPOSITORY" --color B60205 \
+                --description "Intentional breaking change; bypasses the breaking-change guard" 2>/dev/null || true
+              gh pr edit "$pr" --repo "$GITHUB_REPOSITORY" --add-label breaking-change-approved || return 1
+            elif [ "$kind" = "breaking" ]; then
               gh label create "$HOLD_LABEL" --repo "$GITHUB_REPOSITORY" --color B60205 \
                 --description "Never auto-merged" 2>/dev/null || true
               gh pr edit "$pr" --repo "$GITHUB_REPOSITORY" --add-label "$HOLD_LABEL" || return 1
@@ -544,6 +597,21 @@ jobs:
             queued="$(gh pr view "$1" --repo "$GITHUB_REPOSITORY" --json autoMergeRequest \
               --jq 'if .autoMergeRequest then "true" else "false" end')" || return 1
             [ "$queued" = "true" ] || return 0
+            gh pr merge "$1" --repo "$GITHUB_REPOSITORY" --disable-auto || return 1
+          }
+
+          # Disables GitHub auto-merge on PR $1 if a request is queued that would not land
+          # title $2 as the squash headline: another merge method, or a headline from
+          # before a retitle. "$2 (#$1)" is GitHub's default squash headline.
+          withdraw_stale_auto_merge() {
+            local request
+            request="$(gh pr view "$1" --repo "$GITHUB_REPOSITORY" --json autoMergeRequest \
+              --jq '.autoMergeRequest // empty | [(.mergeMethod // "" | ascii_upcase), (.commitHeadline // "")] | @tsv')" || return 1
+            [ -n "$request" ] || return 0
+            if [ "${request%%$'\t'*}" = "SQUASH" ] \
+                && { [ "${request#*$'\t'}" = "$2" ] || [ "${request#*$'\t'}" = "$2 (#$1)" ]; }; then
+              return 0
+            fi
             gh pr merge "$1" --repo "$GITHUB_REPOSITORY" --disable-auto || return 1
           }
 
@@ -613,13 +681,13 @@ jobs:
             node .sdk-infra/scripts/spec-sync.mjs verify --config "${RUNNER_TEMP}/config.json" \
               --base "origin/${base}" --start "$start" --sha "$sha" || return 1
 
-            # An open PR is described for the new commits and taken out of the auto-merge
-            # queue before they are pushed. A pass of sdk-agent-auto-merge.yml in between
-            # then sees the new title (and, for a breaking change, the hold label), so it can
-            # only re-queue the PR for content its policy allows.
+            # An open PR is taken out of GitHub's auto-merge queue, then described for the
+            # new commits, before they are pushed. No auto-merge pass runs meanwhile (the
+            # job shares its concurrency group); a request GitHub already holds is what
+            # the withdrawals are for.
             if [ -n "$pr" ]; then
-              describe_pr "$base" "$branch" "$sha" "$pr" || return 1
               withdraw_auto_merge "$pr" || return 1
+              describe_pr "$base" "$branch" "$sha" "$pr" || return 1
               git push -q --force-with-lease="refs/heads/${branch}:${lease}" "$REMOTE" "${sha}:refs/heads/${branch}" || return 1
               # Again after the push: an auto-merge pass could have queued the old head
               # with its old message between the withdrawal and the push.

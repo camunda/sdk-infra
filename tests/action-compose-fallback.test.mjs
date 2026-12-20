@@ -90,7 +90,15 @@ describe("github.action_path fallbacks", () => {
   // not merely on something that exists.
   for (const name of ["start-camunda", "stop-camunda"]) {
     const action = actionManifests().find((a) => a.name === name);
-    for (const { suffix, resolved } of fallbackPaths(action)) {
+    // start-camunda also runs a script beside its action.yml; only the
+    // compose-directory fallback has to hold the compose files.
+    const composeDirs = fallbackPaths(action).filter((p) =>
+      p.suffix.endsWith("/docker"),
+    );
+    it(`${name}: has a compose-directory fallback`, () => {
+      assert.equal(composeDirs.length, 1);
+    });
+    for (const { suffix, resolved } of composeDirs) {
       it(`${name}: ${suffix} is the directory holding the compose files`, () => {
         assert.ok(
           statSync(resolved).isDirectory(),
