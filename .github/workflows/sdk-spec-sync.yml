@@ -27,9 +27,10 @@
 #                          committed spec), shared with sdk-backport.yml
 #
 # The branch is only ever appended to: a moved base is merged in, never rebased, so
-# commits the follow-up agent or a person added survive. A merge of the base that git
-# makes cleanly and regeneration leaves alone is not pushed: PR CI already tests the
-# branch merged with its base, so it would only re-run CI. `refresh` runs the repo's
+# commits the follow-up agent or a person added survive. Each such merge is pushed even
+# when it brings nothing else: the SDK repos neither require up-to-date branches nor use
+# a merge queue, so that push is what runs PR CI against the current base before the PR
+# auto-merges. `refresh` runs the repo's
 # generator with read-only access and no secrets; `publish` holds the App token, runs
 # nothing from the repo, and pushes only a fast-forward whose new commits change generated
 # or spec paths (a merge must otherwise equal git's clean merge of its two parents). When
@@ -380,17 +381,6 @@ jobs:
               -m "Refresh the bundled spec with the spec-refresh commands and regenerate from it." \
               || { status failed "could not commit"; exit 1; }
             git diff --stat HEAD~1 HEAD | tail -1
-          fi
-
-          # A merge of the moved base that regeneration left as git merged it adds nothing:
-          # PR CI already tests the branch merged with its base. Pushing it would only
-          # re-run CI, so the branch stays put. A merge that resolved conflicts, or that
-          # regeneration changed, is still pushed.
-          if [ "$(git rev-parse -q --verify HEAD^1)" = "$START" ] \
-              && [ "$(git rev-parse -q --verify HEAD^2)" = "$(git rev-parse "origin/${BASE}")" ] \
-              && clean="$(git merge-tree --write-tree "$START" "origin/${BASE}" 2>/dev/null)" \
-              && [ "${clean%%$'\n'*}" = "$(git rev-parse 'HEAD^{tree}')" ]; then
-            git reset -q --hard "$START"
           fi
 
           if [ "$(git rev-parse HEAD)" = "$START" ]; then

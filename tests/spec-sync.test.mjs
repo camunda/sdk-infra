@@ -319,27 +319,14 @@ describe('sdk-spec-sync.yml refresh step', { skip: !hasYq && 'yq is not installe
     return { r, start };
   }
 
-  it('leaves the branch alone when merging the moved base is all there is to push', () => {
+  // The SDK repos do not require up-to-date branches, so this push is what re-runs PR CI
+  // against the current base before auto-merge.
+  it('pushes a clean merge of the moved base even when nothing else changed', () => {
     const { r, start } = movedBase({ mainFiles: { 'src/hand.ts': 'h2' } });
     const { res, status } = run(r, { start, upstream: '{"v":2}' });
-    assert.equal(status.status, 'unchanged', res.stdout + res.stderr);
-    assert.equal(r.git('rev-parse', 'HEAD'), start);
-    r.cleanup();
-  });
-
-  it('pushes a merge of the moved base that had to resolve a conflict', () => {
-    const { r, start } = movedBase({ mainFiles: { 'src/gen/spec.json': '{"v":1,"main":true}' } });
-    const { res, status } = run(r, { start, upstream: '{"v":2}', regenerate: 'true' });
     assert.equal(status.status, 'changed', res.stdout + res.stderr);
     assert.equal(r.git('rev-parse', `${status.sha}^1`), start);
-    r.cleanup();
-  });
-
-  it('pushes a merge of the moved base when regeneration changes the merged code', () => {
-    const { r, start } = movedBase({ mainFiles: { 'src/hand.ts': 'h2' } });
-    const { res, status } = run(r, { start, upstream: '{"v":2}', regenerate: 'echo regenerated > src/gen/b.ts' });
-    assert.equal(status.status, 'changed', res.stdout + res.stderr);
-    assert.equal(r.git('show', `${status.sha}:src/gen/b.ts`), 'regenerated');
+    assert.equal(r.git('rev-parse', `${status.sha}^2`), r.git('rev-parse', 'origin/main'));
     r.cleanup();
   });
 
