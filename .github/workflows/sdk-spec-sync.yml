@@ -570,6 +570,9 @@ jobs:
               elif [ -n "$summary_body" ] && [ "${current#"$summary_body"}" = "$current" ]; then
                 gh pr edit "$pr" --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body" || return 1
               fi
+              # Even with the title already right (a person retitled it), GitHub may hold
+              # a request queued under the old one, which the labels below could let merge.
+              withdraw_stale_auto_merge "$pr" "$title" || return 1
             fi
             if [ "$kind" = "breaking" ] && breaking_allowed "$base"; then
               # The breaking-change guard reads this label, and re-runs when it is added.
@@ -594,6 +597,21 @@ jobs:
             queued="$(gh pr view "$1" --repo "$GITHUB_REPOSITORY" --json autoMergeRequest \
               --jq 'if .autoMergeRequest then "true" else "false" end')" || return 1
             [ "$queued" = "true" ] || return 0
+            gh pr merge "$1" --repo "$GITHUB_REPOSITORY" --disable-auto || return 1
+          }
+
+          # Disables GitHub auto-merge on PR $1 if a request is queued that would not land
+          # title $2 as the squash headline: another merge method, or a headline from
+          # before a retitle. "$2 (#$1)" is GitHub's default squash headline.
+          withdraw_stale_auto_merge() {
+            local request
+            request="$(gh pr view "$1" --repo "$GITHUB_REPOSITORY" --json autoMergeRequest \
+              --jq '.autoMergeRequest // empty | [(.mergeMethod // "" | ascii_upcase), (.commitHeadline // "")] | @tsv')" || return 1
+            [ -n "$request" ] || return 0
+            if [ "${request%%$'\t'*}" = "SQUASH" ] \
+                && { [ "${request#*$'\t'}" = "$2" ] || [ "${request#*$'\t'}" = "$2 (#$1)" ]; }; then
+              return 0
+            fi
             gh pr merge "$1" --repo "$GITHUB_REPOSITORY" --disable-auto || return 1
           }
 

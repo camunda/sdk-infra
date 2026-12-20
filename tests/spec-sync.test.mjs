@@ -525,7 +525,7 @@ esac
     unchangedWithOpenPr(c, SPEC({ '/widgets': OP }));
     const first = publish(c, { pr: '7', view: JSON.stringify({ title: 'chore(gen): sync upstream spec', body: 'x' }) });
     const title = /--title (feat\(gen\): sync upstream spec \(\+1 operation\))/.exec(first.gh)[1];
-    const { gh } = publish(c, { pr: '7', view: JSON.stringify({ title, body: 'x', autoMergeRequest: { enabledAt: 'now' } }) });
+    const { gh } = publish(c, { pr: '7', view: JSON.stringify({ title, body: 'x', autoMergeRequest: { mergeMethod: 'SQUASH', commitHeadline: title } }) });
     assert.doesNotMatch(gh, /--disable-auto/);
   });
 
@@ -563,6 +563,34 @@ esac
     const held = publish(c, { pr: '7', view, breaking: 'stable/*\n' });
     assert.match(held.gh, /--add-label agent-hold/);
     assert.doesNotMatch(held.gh, /breaking-change-approved/);
+  });
+
+  it('withdraws a request queued under a stale headline before approving a PR whose title is already right', () => {
+    const c = setup();
+    const main = c.git(c.work, 'rev-parse', 'origin/main');
+    c.git(c.work, 'checkout', '-q', '-B', 'base2', main);
+    writeFileSync(path.join(c.work, 'external-spec/bundled/rest-api.bundle.json'), SPEC({ '/widgets': OP }));
+    c.git(c.work, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qam', 'base has widgets');
+    c.git(c.work, 'push', '-q', 'origin', 'HEAD:main');
+    c.git(c.pub, 'fetch', '-q', 'origin');
+    unchangedWithOpenPr(c, SPEC({}));
+    // The title the classifier gives this branch, as a person might already have set it.
+    const probe = publish(c, { pr: '7', view: JSON.stringify({ title: 'x', body: 'x' }), breaking: 'main' });
+    const title = /--title (feat\(gen\)!: .*?) --body/.exec(probe.gh)[1];
+    const run = (autoMergeRequest) => publish(c, {
+      pr: '7', breaking: 'main', view: JSON.stringify({ title, body: 'Breaking:\n- GET /widgets: operation removed\n\nSynced', autoMergeRequest }),
+    });
+    const stale = run({ mergeMethod: 'SQUASH', commitHeadline: 'chore(gen): sync upstream spec' });
+    assert.equal(stale.res.status, 0, stale.output);
+    assert.doesNotMatch(stale.gh, /--title/);
+    const lines = stale.gh.split('\n');
+    const withdraw = lines.findIndex((l) => /^pr merge 7 .*--disable-auto/.test(l));
+    const approve = lines.findIndex((l) => /--add-label breaking-change-approved/.test(l));
+    assert.ok(withdraw >= 0 && withdraw < approve, stale.gh);
+    // A request that would land the current title stays queued; another method does not.
+    assert.doesNotMatch(run({ mergeMethod: 'SQUASH', commitHeadline: title }).gh, /--disable-auto/);
+    assert.doesNotMatch(run({ mergeMethod: 'SQUASH', commitHeadline: `${title} (#7)` }).gh, /--disable-auto/);
+    assert.match(run({ mergeMethod: 'MERGE', commitHeadline: title }).gh, /--disable-auto/);
   });
 
   it('notes the approval in the description of a breaking PR it opens on a breaking-branches base', () => {
