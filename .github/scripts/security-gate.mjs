@@ -130,23 +130,35 @@ const CLOCK_SKEW_MS = 60 * 60_000;
  * commit whose scan happened to finish first cannot stand in for it. With no
  * analysed ancestor, every category seen is required (fails closed).
  * `analyses` comes from GET /code-scanning/analyses?ref=... (any order).
- * Analyses with an `error` never count as coverage.
+ * Analyses with an `error` never count as coverage. An error whose SARIF id is
+ * in `processingFailed` (see isProcessingFailure) is GitHub's, not the scan's:
+ * that category is settled, as nothing will analyse the commit again, and is
+ * reported in `processingFailed` rather than `failed`.
  */
-export function analysisCoverage(analyses, sha, ancestors) {
+export function analysisCoverage(analyses, sha, ancestors, processingFailed = new Set()) {
   const mine = analyses.filter((a) => a.commit_sha === sha);
   const analysed = new Set(analyses.map((a) => a.commit_sha));
   const baselineSha = ancestors.find((c) => c !== sha && analysed.has(c));
 
   const present = new Set(mine.filter((a) => !a.error).map(analysisKey));
   const failures = new Map();
+  const settled = new Map();
   for (const a of mine) {
-    if (a.error && !present.has(analysisKey(a))) failures.set(analysisKey(a), a.error);
+    const k = analysisKey(a);
+    if (!a.error || present.has(k)) continue;
+    // A real failure of the scan outweighs GitHub failing to process another run.
+    if (a.sarif_id && processingFailed.has(a.sarif_id)) {
+      if (!failures.has(k)) settled.set(k, a.error);
+    } else {
+      failures.set(k, a.error);
+      settled.delete(k);
+    }
   }
   const expected = new Set(
     (baselineSha ? analyses.filter((a) => a.commit_sha === baselineSha) : analyses).map(analysisKey),
   );
-  for (const k of [...present, ...failures.keys()]) expected.add(k);
-  const missing = [...expected].filter((k) => !present.has(k));
+  for (const k of [...present, ...failures.keys(), ...settled.keys()]) expected.add(k);
+  const missing = [...expected].filter((k) => !present.has(k) && !settled.has(k));
   return {
     hasAny: analyses.length > 0,
     baselineSha,
@@ -154,8 +166,21 @@ export function analysisCoverage(analyses, sha, ancestors) {
     expected: [...expected],
     missing,
     failed: [...failures].map(([k, error]) => `${k}: ${error}`),
-    complete: present.size > 0 && missing.length === 0,
+    processingFailed: [...settled.keys()],
+    processingErrors: [...settled].map(([k, error]) => `${k}: ${error}`),
+    complete: present.size + settled.size > 0 && missing.length === 0,
   };
+}
+
+/**
+ * Whether an analysis's error is GitHub failing to process results it had
+ * already accepted: GitHub reports the SARIF upload as processed with no
+ * errors, yet stores the analysis with an error (typically "Unknown Error" and
+ * no rules). A failed scan reports its own errors on the upload instead.
+ * `sarif` is GET /code-scanning/sarifs/{sarif_id}.
+ */
+export function isProcessingFailure(analysis, sarif) {
+  return Boolean(analysis?.error) && sarif?.processing_status === "complete" && !(sarif.errors?.length);
 }
 
 /**
@@ -475,9 +500,25 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
   const committed = Date.parse(commits[0].commit?.committer?.date);
   const notBefore = Number.isFinite(committed) ? committed - CLOCK_SKEW_MS : -Infinity;
 
+  // GitHub sometimes fails to process results it has accepted from a scan that
+  // succeeded. Default setup runs cannot be re-run, so that commit can never be
+  // analysed again: treat the category as settled and fall back to its latest
+  // successful analysis, as on a timeout. Anything not proven to be such a
+  // failure (including a failed lookup) still blocks.
+  const processingFailed = new Set();
+  const checkedSarifs = new Set();
+  const cover = (analyses) => {
+    for (const a of analyses ?? []) {
+      if (a.commit_sha !== sha || !a.error || !a.sarif_id || checkedSarifs.has(a.sarif_id)) continue;
+      checkedSarifs.add(a.sarif_id);
+      const sarif = api([`repos/${repo}/code-scanning/sarifs/${a.sarif_id}`]);
+      if (sarif.ok && isProcessingFailure(a, sarif.data)) processingFailed.add(a.sarif_id);
+    }
+    return analysisCoverage(analyses ?? [], sha, ancestorShas, processingFailed);
+  };
   // A failed analysis of the commit blocks whenever it is seen, including on
   // pages read before an API error that otherwise fails open.
-  const failedIn = (analyses) => analysisCoverage(analyses ?? [], sha, ancestorShas).failed;
+  const failedIn = (analyses) => cover(analyses).failed;
   const failedMessage = (failed) => `code scanning failed to analyse ${sha} (${failed.join("; ")}). Re-run the analysis, then re-run this release.`;
 
   let coverage;
@@ -489,7 +530,7 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
       if (seen.length) return fail(failedMessage(seen));
       return infra(`listing analyses failed: ${res.message}`);
     }
-    coverage = analysisCoverage(res.data, sha, ancestorShas);
+    coverage = cover(res.data);
     if (!coverage.hasAny) return { status: "missing", message: `no code scanning analyses for ${ref}.${tagHint}`, alerts: [] };
     if (coverage.failed.length) return fail(failedMessage(coverage.failed));
     // Coverage computed from a window that hit the page cap is unproven.
@@ -503,13 +544,17 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
   }
 
   let message;
+  const withNote = (note) => (message ? `${message} ${note}` : note);
+  if (coverage.processingFailed.length) {
+    message = `GitHub failed to process the code scanning results of ${sha.slice(0, 12)} (${coverage.processingErrors.join("; ")}), although the scan itself succeeded and its upload was processed without errors. The analysis cannot be re-run, so for ${coverage.processingFailed.join(", ")} the gate falls back to the latest successful analysis:`;
+  }
   if (!coverage.complete) {
     const outstanding = coverage.missing.join(", ");
     // A late analysis is usually a CI outage, so fall back to the ref's latest
     // analysis rather than block every release until Actions recovers.
-    message = waitMinutes > 0
+    message = withNote(waitMinutes > 0
       ? `code scanning did not finish analysing ${sha.slice(0, 12)} within ${waitMinutes} minutes (outstanding: ${outstanding}); alerts reflect the latest completed analysis of ${ref}, so findings new in this commit are not checked.`
-      : `waiting is disabled and ${sha.slice(0, 12)} has not been analysed by ${outstanding}; alerts reflect the latest analysis of ${ref}.`;
+      : `waiting is disabled and ${sha.slice(0, 12)} has not been analysed by ${outstanding}; alerts reflect the latest analysis of ${ref}.`);
   }
 
   const res = api(["--paginate", "--slurp", `repos/${repo}/code-scanning/alerts?${query}&state=open&per_page=100`]);
@@ -536,6 +581,10 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
     return alert;
   });
 
+  // The categories whose alerts must describe this commit or an accepted
+  // fallback: those that analysed it, and those GitHub failed to process.
+  const checkedKeys = (...covs) => [...new Set(covs.flatMap((c) => [...c.present, ...c.processingFailed]))];
+
   // Re-read the analyses after listing alerts, over a window that provably
   // holds every analysis of the commit (as the wait does), so that:
   // - an analysis of the commit that failed late (for example the category
@@ -546,7 +595,7 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
   const after = fetchAnalyses(
     api, repo, query,
     (all) => windowIsSufficient(all, sha, notBefore, ancestors)
-      && !movedPast(all, sha, [...new Set([...coverage.present, ...analysisCoverage(all, sha, ancestorShas).present])]).unresolved.length,
+      && !movedPast(all, sha, checkedKeys(coverage, analysisCoverage(all, sha, ancestorShas, processingFailed))).unresolved.length,
   );
   const movedText = (moved) => `${ref} has moved on to ${moved.slice(0, 12)}, so its open alerts describe that commit rather than ${sha.slice(0, 12)}.`;
   // Two pushes close together. If every category's newest analysis is of an
@@ -560,12 +609,12 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
   // commit: after a timeout, a category that never did could have moved
   // anywhere. Any unresolved category fails closed.
   const resolveMoved = (data) => {
-    const keys = [...new Set([...coverage.expected, ...analysisCoverage(data, sha, ancestorShas).expected])];
+    const keys = [...new Set([...coverage.expected, ...analysisCoverage(data, sha, ancestorShas, processingFailed).expected])];
     const { others, unresolved } = movedPast(data, sha, keys);
     if (unresolved.length) return null;
     if (others.every((c) => ancestorShas.includes(c))) {
       const older = others.map((c) => c.slice(0, 12)).join(", ");
-      return { fallback: `code scanning finished analysing ${older}, an ancestor, after ${sha.slice(0, 12)}, so the open alerts of ${ref} describe that commit; findings new in ${sha.slice(0, 12)} are not checked.` };
+      return { fallback: `the latest successful analyses of ${ref} are of ${older}, an ancestor of ${sha.slice(0, 12)}, so its open alerts describe that commit; findings new in ${sha.slice(0, 12)} are not checked.` };
     }
     if (runEvent !== "push" || runRef !== ref || !ref.startsWith("refs/heads/")) return null;
     const newer = others.filter((c) => !ancestorShas.includes(c));
@@ -589,13 +638,12 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
       },
     };
   };
-  const withNote = (note) => (message ? `${message} ${note}` : note);
   if (!after.ok) {
     // What the pages read before the error prove still counts.
     const seen = failedIn(after.data);
     if (seen.length) return fail(failedMessage(seen));
-    const partial = analysisCoverage(after.data ?? [], sha, ancestorShas);
-    const { moved } = movedPast(after.data ?? [], sha, [...new Set([...coverage.present, ...partial.present])]);
+    const partial = cover(after.data);
+    const { moved } = movedPast(after.data ?? [], sha, checkedKeys(coverage, partial));
     if (moved && waitMinutes > 0) {
       // A category the partial window did not reach is unresolved, so it fails closed.
       const resolved = resolveMoved(after.data ?? []);
@@ -611,11 +659,15 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
   if (after.truncated) {
     return fail(`the latest ${MAX_ANALYSIS_PAGES * 100} code scanning analyses of ${ref} do not reach back far enough to recheck ${sha}, so its alerts cannot be trusted.`);
   }
-  const late = analysisCoverage(after.data, sha, ancestorShas);
+  const late = cover(after.data);
   if (late.failed.length) return fail(failedMessage(late.failed));
+  if (late.processingFailed.length && !coverage.processingFailed.length) {
+    message = withNote(`GitHub failed to process the code scanning results of ${sha.slice(0, 12)} (${late.processingErrors.join("; ")}), although the scan itself succeeded. The analysis cannot be re-run, so for ${late.processingFailed.join(", ")} the gate falls back to the latest successful analysis:`);
+  }
   // Categories that analysed the commit only after the wait count too: if one
-  // has since moved on, its alerts describe another commit.
-  const analysed = [...new Set([...coverage.present, ...late.present])];
+  // has since moved on, its alerts describe another commit. So do categories
+  // GitHub failed to process: their alerts must come from an ancestor.
+  const analysed = checkedKeys(coverage, late);
   if (analysed.length) {
     const { moved, unresolved } = movedPast(after.data, sha, analysed);
     if (unresolved.length) {

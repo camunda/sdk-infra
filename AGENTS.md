@@ -223,7 +223,13 @@ publish job `needs`. The points below are deliberate:
   dates of the published commit and of every ancestor up to the baseline
   (less an hour for clock skew). If the page cap stops it first, it fails
   closed. An analysis that reports an error never counts:
-  the gate fails at once. Tags are never analysed, so tag- and
+  the gate fails at once. The one exception is GitHub failing to process
+  results it accepted: the analysis has an error (typically "Unknown
+  Error", no rules) but its SARIF upload reports `complete` with no errors.
+  Default setup runs cannot be re-run, so that commit would block for good;
+  the category instead falls back to its latest successful analysis, which
+  must be of an ancestor (or a descendant that supersedes the run), with a
+  warning, as on a timeout. A failed SARIF lookup still blocks. Tags are never analysed, so tag- and
   release-triggered callers pass `ref: refs/heads/<branch>`.
 - **Alerts must describe the published commit.** Alerts listed by ref reflect
   the newest analysis of each category, so they can describe another commit

@@ -115,6 +115,20 @@ describe("analysisCoverage", () => {
     assert.deepEqual(c.failed, ["CodeQL|js: extraction failed"]);
   });
 
+  it("settles a category GitHub failed to process, but a real failure still wins", () => {
+    const processing = { ...analysis(SHA, "js", 30, "Unknown Error"), sarif_id: "s1" };
+    const c = analysisCoverage([processing, analysis(PREV, "js", 10)], SHA, HISTORY, new Set(["s1"]));
+    assert.equal(c.complete, true);
+    assert.deepEqual(c.failed, []);
+    assert.deepEqual(c.processingFailed, ["CodeQL|js"]);
+    // Without the SARIF proof it is an ordinary failure.
+    assert.deepEqual(analysisCoverage([processing, analysis(PREV, "js", 10)], SHA, HISTORY).failed, ["CodeQL|js: Unknown Error"]);
+    const real = { ...analysis(SHA, "js", 31, "extraction failed"), sarif_id: "s2" };
+    const both = analysisCoverage([real, processing, analysis(PREV, "js", 10)], SHA, HISTORY, new Set(["s1"]));
+    assert.deepEqual(both.failed, ["CodeQL|js: extraction failed"]);
+    assert.deepEqual(both.processingFailed, []);
+  });
+
   it("is incomplete when sha has not been analysed at all", () => {
     assert.equal(analysisCoverage([analysis(PREV, "js", 10)], SHA, HISTORY).complete, false);
   });
@@ -377,6 +391,59 @@ describe("collectCodeScanning", () => {
     assert.match(r.message, /out of memory/);
   });
 
+  describe("when GitHub fails to process an analysis of the commit", () => {
+    const failedGo = { ...analysis(SHA, "go", 30, "Unknown Error"), sarif_id: "go-sarif" };
+    const list = [failedGo, analysis(SHA, "js", 29), analysis(PREV, "go", 10), analysis(PREV, "js", 9), analysis(OLDER, "go", -100)];
+    const withSarif = (sarif) => {
+      const { api, calls } = fakeApi([list]);
+      return {
+        calls,
+        api: (args) => {
+          if (!args.at(-1).includes("/code-scanning/sarifs/")) return api(args);
+          calls.push(args.at(-1));
+          return sarif;
+        },
+      };
+    };
+
+    it("falls back to the category's latest successful analysis without waiting, and still blocks on alerts", async () => {
+      const { api, calls } = withSarif({ ok: true, data: { processing_status: "complete", errors: null } });
+      const r = await collectCodeScanning({ ...opts, waitMinutes: 20, api, now: () => T0 });
+      assert.equal(r.status, "ok", r.message);
+      assert.equal(r.alerts.length, 1, "the alerts it read still count");
+      assert.match(r.message, /GitHub failed to process the code scanning results of a{12} \(CodeQL\|go: Unknown Error\)/);
+      assert.match(r.message, /latest successful analyses of refs\/heads\/main are of b{12}, an ancestor[\s\S]*not checked/);
+      assert.ok(calls.some((c) => c.endsWith("/code-scanning/sarifs/go-sarif")));
+      // No waiting: one poll, then the recheck.
+      assert.equal(calls.filter((c) => c.includes("&page=1")).length, 2);
+    });
+
+    it("still blocks when the upload itself reports the failure", async () => {
+      const { api } = withSarif({ ok: true, data: { processing_status: "failed", errors: ["unsuccessful execution"] } });
+      const r = await collectCodeScanning({ ...opts, waitMinutes: 20, api, now: () => T0 });
+      assert.equal(r.status, "error");
+      assert.match(r.message, /failed to analyse[\s\S]*Unknown Error/);
+    });
+
+    it("still blocks when the upload status cannot be read", async () => {
+      const { api } = withSarif({ ok: false, message: "HTTP 500" });
+      const r = await collectCodeScanning({ ...opts, waitMinutes: 20, api, now: () => T0 });
+      assert.equal(r.status, "error");
+      assert.notEqual(r.infra, true);
+    });
+
+    it("still fails closed when that category's latest successful analysis is of an unrelated commit", async () => {
+      // Not a push to the ref, so a newer commit cannot supersede this run.
+      const { api: base } = withSarif({ ok: true, data: { processing_status: "complete", errors: [] } });
+      const moved = [analysis(NEXT, "go", 40), ...list];
+      const { api: listApi } = fakeApi([list, moved]);
+      const api = (args) => (args.at(-1).includes("/code-scanning/sarifs/") ? base(args) : listApi(args));
+      const r = await collectCodeScanning({ ...opts, waitMinutes: 20, api, now: () => T0 });
+      assert.equal(r.status, "error");
+      assert.match(r.message, /moved on to c{12}/);
+    });
+  });
+
   it("falls back to the ref's latest analysis when the commit's does not arrive in time", async () => {
     let t = 0;
     const { api } = fakeApi([[analysis(PREV, "js", 10), analysis(OLDER, "js", -100)]]);
@@ -483,7 +550,7 @@ describe("collectCodeScanning", () => {
     const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api });
     assert.equal(r.status, "ok", r.message);
     assert.equal(r.alerts.length, 1, "the ancestor's alerts still block");
-    assert.match(r.message, /finished analysing b{12}, an ancestor[\s\S]*not checked/);
+    assert.match(r.message, /latest successful analyses of refs\/heads\/main are of b{12}, an ancestor[\s\S]*not checked/);
   });
 
   const pushRun = { runEvent: "push", runRef: "refs/heads/main" };
