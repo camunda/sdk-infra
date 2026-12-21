@@ -592,13 +592,18 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
   // - alerts listed by ref, which describe the newest analysis of each
   //   category, still describe the commit for every category that analysed it.
   //   A push that lands during collection is caught too.
-  const after = fetchAnalyses(
-    api, repo, query,
-    (all) => windowIsSufficient(all, sha, notBefore, ancestors)
-      // cover, not analysisCoverage: a processing failure first seen here must be
-      // classified before deciding the window holds its fallback analysis.
-      && !movedPast(all, sha, checkedKeys(coverage, cover(all))).unresolved.length,
-  );
+  const after = fetchAnalyses(api, repo, query, (all) => {
+    if (!windowIsSufficient(all, sha, notBefore, ancestors)) return false;
+    // cover, not analysisCoverage: a processing failure first seen here must be
+    // classified before deciding the window holds its fallback analysis.
+    const seen = cover(all);
+    const checked = movedPast(all, sha, checkedKeys(coverage, seen));
+    if (checked.unresolved.length) return false;
+    // A moved category sends resolveMoved over every expected category, so the
+    // window must hold each one's latest successful analysis too.
+    if (!checked.moved) return true;
+    return !movedPast(all, sha, [...new Set([...coverage.expected, ...seen.expected])]).unresolved.length;
+  });
   const movedText = (moved) => `${ref} has moved on to ${moved.slice(0, 12)}, so its open alerts describe that commit rather than ${sha.slice(0, 12)}.`;
   // Two pushes close together. If every category's newest analysis is of an
   // ancestor, its scan just finished after this commit's: the ref's alerts stay
