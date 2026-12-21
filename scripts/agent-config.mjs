@@ -23,7 +23,7 @@ import { appendFileSync, readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
 export const LANGUAGES = ['js', 'python', 'csharp', 'go', 'rust', 'java', 'php', 'd'];
-const KEYS = ['language', 'verify-commands', 'verify-artifacts', 'spec-refresh-commands', 'spec-refresh-artifacts'];
+const KEYS = ['language', 'verify-commands', 'verify-artifacts', 'spec-refresh-commands', 'spec-refresh-artifacts', 'spec-review-artifacts'];
 
 const blank = (s) => !String(s ?? '').trim();
 const joinLines = (...parts) => parts.filter((p) => !blank(p)).map((p) => String(p).replace(/\n+$/, '')).join('\n');
@@ -51,6 +51,9 @@ export function validate(config) {
   // would only let a verify command change it unnoticed.
   if (!blank(config['spec-refresh-artifacts']) && blank(config['spec-refresh-commands'])) {
     errors.push('"spec-refresh-artifacts" needs "spec-refresh-commands": nothing else may change those files');
+  }
+  if (!blank(config['spec-review-artifacts']) && blank(config['spec-refresh-artifacts'])) {
+    errors.push('"spec-review-artifacts" needs "spec-refresh-artifacts": a spec sync may only change files listed there');
   }
   return errors;
 }

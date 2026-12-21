@@ -8,11 +8,15 @@
 // to JSON with `yq`, so this script needs no YAML parser.
 //
 //   node spec-sync.mjs config --agent agent.json --backport backport.json
-//     Prints { language, refresh, regenerate, generatedPaths, artifacts } as JSON.
+//     Prints { language, refresh, regenerate, generatedPaths, artifacts, reviewArtifacts }
+//     as JSON.
 //     Exits 2 when a setting is missing.
 //   node spec-sync.mjs outside --config cfg.json --changed files.txt
 //     Prints the NUL-separated changed files that are neither generated paths nor
 //     spec artifacts. Always exits 0.
+//   node spec-sync.mjs review --config cfg.json --from <ref> --to <ref>
+//     Prints, one per line, the files changed between the two refs that match
+//     reviewArtifacts: spec files the classifier cannot read. Run from the repo.
 //   node spec-sync.mjs verify --config cfg.json --base <ref> --start <sha> --sha <sha>
 //     Exits 1 unless every commit in start..sha that is not on <base> either changes
 //     only generated paths and spec artifacts, or merges a commit on <base> and holds,
@@ -35,6 +39,7 @@ export function config({ agent, backport }) {
     regenerate: b.regenerate ?? '',
     generatedPaths: Array.isArray(b['generated-paths']) ? b['generated-paths'] : [],
     artifacts: lines(a['spec-refresh-artifacts']),
+    reviewArtifacts: lines(a['spec-review-artifacts']),
   };
   const errors = [];
   if (!cfg.refresh.trim()) errors.push('spec-refresh-commands is not set in .github/sdk-agent.yml');
@@ -47,6 +52,12 @@ export function config({ agent, backport }) {
 /** True if a spec sync may change `file`: a generated path, or a spec artifact. */
 export function allowed(cfg, file) {
   return isGenerated(cfg.generatedPaths, file) || cfg.artifacts.some((g) => matchGlob(g, file));
+}
+
+/** The files in `files` that need review: spec files the classifier cannot read. */
+export function review(cfg, files) {
+  const globs = cfg.reviewArtifacts ?? [];
+  return files.filter((f) => globs.some((g) => matchGlob(g, f)));
 }
 
 function git(cwd, ...args) {
@@ -138,13 +149,18 @@ export function main(argv, { stdout = process.stdout, stderr = process.stderr } 
     }
     return 0;
   }
+  if (command === 'review') {
+    for (const k of ['config', 'from', 'to']) if (!o[k]) throw new Error(`--${k} is required`);
+    for (const f of review(readJson(o.config), changedFiles(process.cwd(), o.from, o.to))) stdout.write(`${f}\n`);
+    return 0;
+  }
   if (command === 'verify') {
     for (const k of ['config', 'base', 'start', 'sha']) if (!o[k]) throw new Error(`--${k} is required`);
     const errors = verify(readJson(o.config), { base: o.base, start: o.start, sha: o.sha });
     for (const e of errors) stderr.write(`::error::${e}\n`);
     return errors.length ? 1 : 0;
   }
-  throw new Error(`unknown command: ${command} (expected config, outside or verify)`);
+  throw new Error(`unknown command: ${command} (expected config, outside, review or verify)`);
 }
 
 // Compared as real paths: run through a symlinked checkout, argv[1] keeps the link.

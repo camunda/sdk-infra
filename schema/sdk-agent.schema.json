@@ -5,7 +5,8 @@
   "type": "object",
   "additionalProperties": false,
   "dependencies": {
-    "spec-refresh-artifacts": ["spec-refresh-commands"]
+    "spec-refresh-artifacts": ["spec-refresh-commands"],
+    "spec-review-artifacts": ["spec-refresh-artifacts"]
   },
   "properties": {
     "language": {
@@ -28,6 +29,10 @@
     "spec-refresh-artifacts": {
       "type": "string",
       "description": "Globs of the files spec-refresh-commands rewrites (the spec bundle). Added to verify-artifacts only when the spec-refresh commands run, and the only files besides generated-paths in .github/backport.yml that a spec-sync PR may change. Requires spec-refresh-commands."
+    },
+    "spec-review-artifacts": {
+      "type": "string",
+      "description": "Globs of spec files the refresh writes that sdk-spec-sync.yml cannot classify, because its classifier reads only the OpenAPI bundle (e.g. a gRPC .proto). A spec-sync PR that changes one is titled at least fix(gen), carries the hold label and lists the files, so a person checks them, retitles it if needed, and merges it. Spec sync never lowers such a PR's title. Each file must also match spec-refresh-artifacts. Requires spec-refresh-artifacts."
     }
   }
 }
