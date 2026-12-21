@@ -31,6 +31,13 @@ test('validate rejects unknown keys, non-strings, unknown languages and empty co
     validate({ 'verify-commands': 'x', 'spec-refresh-artifacts': 'external-spec/**' }).join(),
     /"spec-refresh-artifacts" needs "spec-refresh-commands"/,
   );
+  assert.match(
+    validate({ 'spec-refresh-commands': 'x', 'spec-review-artifacts': 'external-spec/proto/**' }).join(),
+    /"spec-review-artifacts" needs "spec-refresh-artifacts"/,
+  );
+  assert.deepEqual(validate({
+    'spec-refresh-commands': 'x', 'spec-refresh-artifacts': 'external-spec/**', 'spec-review-artifacts': 'external-spec/proto/**',
+  }), []);
 });
 
 test('refresh artifacts are allowed only when refresh commands run', () => {

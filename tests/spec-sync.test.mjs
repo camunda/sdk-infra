@@ -11,7 +11,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, symlinkSyn
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { allowed, config, verify } from '../scripts/spec-sync.mjs';
+import { allowed, config, review, verify } from '../scripts/spec-sync.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -36,7 +36,18 @@ describe('spec-sync config', () => {
       regenerate: './scripts/generate.sh',
       generatedPaths: ['client'],
       artifacts: ['external-spec/bundled/**'],
+      reviewArtifacts: [],
     });
+  });
+
+  it('picks out the changed files the classifier cannot read', () => {
+    const { config: cfg } = config({
+      agent: { 'spec-refresh-commands': 'x', 'spec-refresh-artifacts': 'external-spec/**', 'spec-review-artifacts': 'external-spec/proto/**\n' },
+      backport: { 'generated-paths': ['client'], regenerate: 'x' },
+    });
+    assert.deepEqual(review(cfg, ['external-spec/bundled/a.json', 'external-spec/proto/gateway.proto', 'client/x.go']),
+      ['external-spec/proto/gateway.proto']);
+    assert.deepEqual(review({ reviewArtifacts: [] }, ['external-spec/proto/gateway.proto']), []);
   });
 
   it('names every missing setting', () => {
@@ -373,7 +384,8 @@ esac
   after(() => rmSync(tmp, { recursive: true, force: true }));
 
   // A bare "GitHub" remote with main, plus a work clone and a publish clone.
-  function setup() {
+  // With `reviewProto`, the repo refreshes a gateway.proto the classifier cannot read.
+  function setup({ reviewProto = false } = {}) {
     const dir = mkdtempSync(path.join(tmp, 'case-'));
     const run = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
     run(dir, 'init', '-q', '--bare', '-b', 'main', 'remote.git');
@@ -381,7 +393,10 @@ esac
     run(dir, 'clone', '-q', remote, 'work');
     const work = path.join(dir, 'work');
     const files = {
-      '.github/sdk-agent.yml': 'language: js\nverify-commands: "true"\nspec-refresh-commands: "true"\nspec-refresh-artifacts: |\n  external-spec/bundled/**\n',
+      '.github/sdk-agent.yml': reviewProto
+        ? 'language: go\nverify-commands: "true"\nspec-refresh-commands: "true"\nspec-refresh-artifacts: |\n  external-spec/bundled/**\n  external-spec/proto/**\nspec-review-artifacts: |\n  external-spec/proto/**\n'
+        : 'language: js\nverify-commands: "true"\nspec-refresh-commands: "true"\nspec-refresh-artifacts: |\n  external-spec/bundled/**\n',
+      'external-spec/proto/gateway.proto': 'v1',
       '.github/backport.yml': 'generated-paths:\n  - src/gen\n  - external-spec/bundled\nregenerate: "true"\n',
       'external-spec/bundled/rest-api.bundle.json': SPEC({}),
       'src/gen/a.ts': '1',
@@ -646,6 +661,105 @@ esac
     // And again once the new head is pushed, for a request queued in between.
     const after = gh.split('\n').filter((l) => /^pr merge 7 .*--disable-auto/.test(l)).map((l) => l.split(' @')[1]);
     assert.ok(after.includes(sha), gh);
+  });
+
+  it('holds a new PR that changes a review-only spec file, titled at least fix(gen)', () => {
+    const c = setup({ reviewProto: true });
+    const main = c.git(c.work, 'rev-parse', 'origin/main');
+    result(c, { from: main, files: { 'external-spec/proto/gateway.proto': 'v2' } });
+    const { res, gh, output } = publish(c);
+    assert.equal(res.status, 0, output);
+    assert.match(gh, /^pr create .*--title fix\(gen\): sync upstream spec .*Held for review.*- `external-spec\/proto\/gateway\.proto`/m);
+    assert.match(gh, /^pr edit 7 --repo o\/r --add-label agent-hold/m);
+  });
+
+  it('keeps a title a reviewer raised on a review-held PR, and still holds it', () => {
+    const c = setup({ reviewProto: true });
+    // An unchanged branch with an open PR, whose sync changed only the proto.
+    const main = c.git(c.work, 'rev-parse', 'origin/main');
+    const head = result(c, { from: main, files: { 'external-spec/proto/gateway.proto': 'v2' } });
+    c.git(c.work, 'push', '-q', 'origin', `${head}:refs/heads/spec-sync/main`);
+    writeFileSync(path.join(c.dir, 'results', 'spec-sync-0', 'status.json'),
+      JSON.stringify({ base: 'main', branch: 'spec-sync/main', status: 'unchanged', reason: '', open: '7' }));
+    const raised = 'feat(gen): sync upstream spec and add the StreamJobs RPC';
+    const kept = publish(c, { pr: '7', view: JSON.stringify({ title: raised, body: 'x' }) });
+    assert.equal(kept.res.status, 0, kept.output);
+    assert.doesNotMatch(kept.gh, /--title/);
+    assert.match(kept.gh, /--add-label agent-hold/);
+    // A lower title (the computed fix) does not overrule the floor either way.
+    const lowered = publish(c, { pr: '7', view: JSON.stringify({ title: 'chore(gen): sync upstream spec', body: 'x' }) });
+    assert.match(lowered.gh, /^pr edit 7 .*--title fix\(gen\): sync upstream spec/m);
+  });
+
+  it('holds a review-only change even on a breaking-branches base', () => {
+    const c = setup({ reviewProto: true });
+    const main = c.git(c.work, 'rev-parse', 'origin/main');
+    c.git(c.work, 'checkout', '-q', '-B', 'base2', main);
+    writeFileSync(path.join(c.work, 'external-spec/bundled/rest-api.bundle.json'), SPEC({ '/widgets': OP }));
+    c.git(c.work, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qam', 'base has widgets');
+    c.git(c.work, 'push', '-q', 'origin', 'HEAD:main');
+    const base = c.git(c.work, 'rev-parse', 'HEAD');
+    result(c, { from: base, files: { 'external-spec/bundled/rest-api.bundle.json': SPEC({}), 'external-spec/proto/gateway.proto': 'v2' } });
+    const { res, gh, output } = publish(c, { breaking: 'main' });
+    assert.equal(res.status, 0, output);
+    assert.match(gh, /^pr create .*--title feat\(gen\)!: sync upstream spec/m);
+    assert.match(gh, /--add-label breaking-change-approved/);
+    assert.match(gh, /--add-label agent-hold/);
+  });
+
+  // An open PR on an unchanged branch whose sync changed `files`, with title `title`.
+  function openReviewPr(c, files) {
+    const main = c.git(c.work, 'rev-parse', 'origin/main');
+    const head = result(c, { from: main, files });
+    c.git(c.work, 'push', '-q', 'origin', `${head}:refs/heads/spec-sync/main`);
+    writeFileSync(path.join(c.dir, 'results', 'spec-sync-0', 'status.json'),
+      JSON.stringify({ base: 'main', branch: 'spec-sync/main', status: 'unchanged', reason: '', open: '7' }));
+  }
+  const bodyEdit = (gh) => gh.split('\n').find((l) => /^pr edit 7 --repo o\/r --body /.test(l));
+
+  it('keeps the review section of an open PR current without retitling it or touching other text', () => {
+    const c = setup({ reviewProto: true });
+    openReviewPr(c, { 'external-spec/proto/gateway.proto': 'v2' });
+    const title = 'fix(gen): sync upstream spec';
+    // Added to a PR whose title is already right.
+    const added = publish(c, { pr: '7', view: JSON.stringify({ title, body: 'Reviewer notes.' }) });
+    assert.equal(added.res.status, 0, added.output);
+    assert.doesNotMatch(added.gh, /--title/);
+    assert.match(bodyEdit(added.gh), /--body Reviewer notes\.\s+<!-- spec-sync:review -->.*gateway\.proto.*<!-- \/spec-sync:review -->/);
+    // A stale file list is replaced, and the text around it kept.
+    const stale = 'Reviewer notes.\n\n<!-- spec-sync:review -->\n- `old.proto`\n<!-- /spec-sync:review -->\n\nMore notes.';
+    const updated = publish(c, { pr: '7', view: JSON.stringify({ title, body: stale }) });
+    const edit = bodyEdit(updated.gh);
+    assert.match(edit, /^pr edit 7 --repo o\/r --body Reviewer notes\..*gateway\.proto.*<!-- \/spec-sync:review -->\s+More notes\./);
+    assert.doesNotMatch(edit, /old\.proto/);
+    // Already current: no edit.
+    const section = '<!-- spec-sync:review -->\n'
+      + '**Held for review.** This sync changes spec files the classifier cannot read (`spec-review-artifacts`):\n\n'
+      + '- `external-spec/proto/gateway.proto`\n\n'
+      + 'Check them, retitle the PR `feat(gen)` or `feat(gen)!` if they add or break API, and merge it. Spec sync keeps a raised title.\n'
+      + '<!-- /spec-sync:review -->';
+    const again = publish(c, { pr: '7', view: JSON.stringify({ title, body: `Reviewer notes.\n\n${section}` }) });
+    assert.equal(bodyEdit(again.gh), undefined, again.gh);
+  });
+
+  it('removes the review section once the review-only files no longer change', () => {
+    const c = setup({ reviewProto: true });
+    openReviewPr(c, { 'src/gen/a.ts': '2' });
+    const body = 'Notes.\n\n<!-- spec-sync:review -->\n- `external-spec/proto/gateway.proto`\n<!-- /spec-sync:review -->';
+    const { res, gh, output } = publish(c, { pr: '7', view: JSON.stringify({ title: 'chore(gen): sync upstream spec', body }) });
+    assert.equal(res.status, 0, output);
+    assert.match(bodyEdit(gh), /^pr edit 7 --repo o\/r --body Notes\. @/);
+    assert.doesNotMatch(gh, /agent-hold/);
+  });
+
+  it('does not hold a sync that leaves the review-only files alone', () => {
+    const c = setup({ reviewProto: true });
+    const main = c.git(c.work, 'rev-parse', 'origin/main');
+    result(c, { from: main, files: { 'src/gen/a.ts': '2' } });
+    const { res, gh, output } = publish(c);
+    assert.equal(res.status, 0, output);
+    assert.match(gh, /^pr create .*--title chore\(gen\): sync upstream spec/m);
+    assert.doesNotMatch(gh, /agent-hold|Held for review/);
   });
 
   it('refuses to publish when an empty branch prefix makes the sync branch the base', () => {
