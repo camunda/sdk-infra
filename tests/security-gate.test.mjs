@@ -418,6 +418,21 @@ describe("collectCodeScanning", () => {
       assert.equal(calls.filter((c) => c.includes("&page=1")).length, 2);
     });
 
+    it("keeps paging the recheck for a failure first seen there, to find its fallback analysis", async () => {
+      let t = 0;
+      // go has not analysed the commit when the wait times out; the recheck then
+      // shows GitHub failed to process it, and go's ancestor analysis sits on page 2.
+      const polled = [analysis(SHA, "js", 30), analysis(PREV, "go", 10), analysis(PREV, "js", 9), analysis(OLDER, "js", -100)];
+      const filler = Array.from({ length: 96 }, (_, i) => analysis("e".repeat(40), "other", 28 - i * 0.01));
+      const recheck = [failedGo, analysis(SHA, "js", 30), ...filler, analysis(PREV, "js", 9), analysis(OLDER, "js", -100), analysis(PREV, "go", 10)];
+      const { api: listApi, calls } = fakeApi([polled, recheck]);
+      const api = (args) => (args.at(-1).includes("/code-scanning/sarifs/") ? { ok: true, data: { processing_status: "complete", errors: null } } : listApi(args));
+      const r = await collectCodeScanning({ ...opts, waitMinutes: 1, api, now: () => (t += 60_000) });
+      assert.ok(calls.some((c) => c.includes("&page=2")), "the recheck must page on to find go's latest successful analysis");
+      assert.equal(r.status, "ok", r.message);
+      assert.match(r.message, /GitHub failed to process[\s\S]*an ancestor/);
+    });
+
     it("still blocks when the upload itself reports the failure", async () => {
       const { api } = withSarif({ ok: true, data: { processing_status: "failed", errors: ["unsuccessful execution"] } });
       const r = await collectCodeScanning({ ...opts, waitMinutes: 20, api, now: () => T0 });

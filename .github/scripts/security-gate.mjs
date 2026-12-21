@@ -595,7 +595,9 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
   const after = fetchAnalyses(
     api, repo, query,
     (all) => windowIsSufficient(all, sha, notBefore, ancestors)
-      && !movedPast(all, sha, checkedKeys(coverage, analysisCoverage(all, sha, ancestorShas, processingFailed))).unresolved.length,
+      // cover, not analysisCoverage: a processing failure first seen here must be
+      // classified before deciding the window holds its fallback analysis.
+      && !movedPast(all, sha, checkedKeys(coverage, cover(all))).unresolved.length,
   );
   const movedText = (moved) => `${ref} has moved on to ${moved.slice(0, 12)}, so its open alerts describe that commit rather than ${sha.slice(0, 12)}.`;
   // Two pushes close together. If every category's newest analysis is of an
