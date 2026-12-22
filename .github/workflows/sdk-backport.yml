@@ -284,7 +284,7 @@ jobs:
             exit 0
           fi
           # e.g. "stable/9=true stable/10=false" (also accepts commas).
-          failed=$(tr ', ' '\n\n' <<< "$BY_TARGET" | sed -n 's/^\(.*\)=false$/\1/p')
+          failed=$(tr -s ', ' '\n' <<< "$BY_TARGET" | sed -n 's/^\(.*\)=false$/\1/p')
           if [ -z "$failed" ]; then
             echo "::warning::Could not tell which targets failed from '${BY_TARGET}'."
             exit 0

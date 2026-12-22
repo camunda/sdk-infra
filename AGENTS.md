@@ -237,9 +237,14 @@ publish job `needs`. The points below are deliberate:
   history:
   - **Every category's newest analysis is of an ancestor**: that scan just
     finished after the published commit's, and the ref's alerts stay on it
-    until the next push, so waiting cannot help. The gate falls back to those
-    alerts with a warning, as on a timeout: they still block, but findings new
-    in the published commit are not checked.
+    until the next push, so waiting cannot help (CodeQL default setup scans
+    consecutive pushes concurrently, finishing in any order). The ref's alerts
+    still block, and for each such category the gate also reads the published
+    commit's own analysis as SARIF (`GET /code-scanning/analyses/{id}`) and adds
+    its unsuppressed findings, less those whose alert number (SARIF `github/alertNumber`) is listed or dismissed on the ref; a finding without one is dropped only when it repeats a listed alert's rule and location.
+    Severity comes from each rule's `security-severity`, as GitHub maps it.
+    A category the commit never analysed, or whose SARIF cannot be read, falls
+    back (as do all of them when the ref's dismissed alerts cannot be listed) with a warning, as on a timeout: findings new there are not checked.
   - **The ref has moved on to a descendant, and the run is a `push` to that
     ref**: the newer push's release run gates and publishes it, and
     semantic-release does not publish from a commit behind its branch. Code

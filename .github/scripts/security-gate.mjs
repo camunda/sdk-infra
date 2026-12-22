@@ -221,6 +221,85 @@ export function movedPast(analyses, sha, keys) {
   return { moved: others[0] ?? null, others, unresolved };
 }
 
+/** GitHub's mapping of a SARIF `security-severity` score to a level. */
+export function severityFromScore(score) {
+  const n = Number(score);
+  if (score === undefined || score === null || score === "" || !Number.isFinite(n) || n <= 0) return null;
+  if (n >= 9) return "critical";
+  if (n >= 7) return "high";
+  if (n >= 4) return "medium";
+  return "low";
+}
+
+/**
+ * The rule a SARIF result refers to. `rule.toolComponent` names the component
+ * (an index into `tool.extensions`, or a name/guid); without one the driver is
+ * meant. An index is read in that component only. A bare rule ID that the
+ * referenced component does not define, or that several components define,
+ * takes the highest `security-severity` among the matches, so an ambiguous
+ * reference cannot lower a finding's severity.
+ */
+const isIndex = (i) => Number.isInteger(i) && i >= 0;
+
+function resolveSarifRule(res, driver, extensions) {
+  const ref = res.rule ?? {};
+  const tc = ref.toolComponent;
+  let comp = driver;
+  if (tc) {
+    // SARIF uses -1 for "no index": resolve such a reference by name/guid.
+    if (isIndex(tc.index)) comp = extensions[tc.index];
+    else comp = [driver, ...extensions].find((c) => c && ((tc.guid && c.guid === tc.guid) || (tc.name && c.name === tc.name)));
+  }
+  const index = isIndex(ref.index) ? ref.index : tc ? undefined : res.ruleIndex;
+  const byIndex = isIndex(index) ? comp?.rules?.[index] : undefined;
+  const id = res.ruleId ?? ref.id ?? byIndex?.id;
+  if (byIndex && (!id || byIndex.id === id || !byIndex.id)) return { id, rule: byIndex };
+  const score = (r) => Number(r?.properties?.["security-severity"]) || 0;
+  const pick = (rs) => rs.filter((r) => r && id && r.id === id).sort((a, b) => score(b) - score(a))[0];
+  const rule = pick(comp?.rules ?? []) ?? pick([driver, ...extensions].flatMap((c) => c?.rules ?? [])) ?? byIndex ?? {};
+  return { id, rule };
+}
+
+/**
+ * The findings of one analysis, read from its SARIF (GET
+ * /code-scanning/analyses/{id} as application/sarif+json), shaped like the
+ * alerts listed by ref. Suppressed results are dropped, unless every
+ * suppression is rejected (SARIF: a rejected suppression leaves the result
+ * active; one with no status is accepted).
+ */
+export function sarifAlerts(sarif, analysis = {}) {
+  const alerts = [];
+  for (const run of sarif?.runs ?? []) {
+    const driver = run.tool?.driver;
+    const extensions = run.tool?.extensions ?? [];
+    for (const res of run.results ?? []) {
+      if ((res.suppressions ?? []).some((x) => x?.status !== "rejected")) continue;
+      const { id, rule } = resolveSarifRule(res, driver, extensions);
+      const loc = res.locations?.[0]?.physicalLocation ?? {};
+      // GitHub stamps each result it has matched to an alert with that alert's
+      // number, which is what identifies a finding: rule and location do not.
+      const number = res.properties?.["github/alertNumber"];
+      const alert = {
+        number: Number.isInteger(number) ? number : undefined,
+        severity: severityFromScore(rule.properties?.["security-severity"]),
+        rule: id,
+        description: rule.shortDescription?.text,
+        path: loc.artifactLocation?.uri,
+        line: loc.region?.startLine,
+        message: [...new Set((res.message?.text ?? "").split("\n").map((l) => l.trim()).filter(Boolean))].join(" "),
+        commit: analysis.commit_sha,
+        category: analysis.category,
+      };
+      for (const k of Object.keys(alert)) if (alert[k] === undefined || alert[k] === null || alert[k] === "") delete alert[k];
+      if (!alert.severity) alert.severity = null;
+      alerts.push(alert);
+    }
+  }
+  return alerts;
+}
+
+const findingKey = (a) => `${a.rule ?? ""}|${a.path ?? ""}|${a.line ?? ""}`;
+
 function severityRank(severity) {
   return SEVERITIES.indexOf((severity ?? "").toLowerCase());
 }
@@ -580,6 +659,7 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
     for (const k of Object.keys(alert)) if (alert[k] === undefined || alert[k] === "") delete alert[k];
     return alert;
   });
+  const listed = alerts;
 
   // The categories whose alerts must describe this commit or an accepted
   // fallback: those that analysed it, and those GitHub failed to process.
@@ -615,13 +695,81 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
   // Resolved over every expected category, not just those that analysed the
   // commit: after a timeout, a category that never did could have moved
   // anywhere. Any unresolved category fails closed.
+  const ownFindings = (data, keys) => {
+    const newest = new Map();
+    for (const a of data) {
+      if (a.error) continue;
+      const k = analysisKey(a);
+      if (!newest.has(k) || createdAt(a) > createdAt(newest.get(k))) newest.set(k, a);
+    }
+    const read = [];
+    const unread = [];
+    const found = [];
+    for (const k of keys) {
+      if (newest.get(k)?.commit_sha === sha) continue;
+      const mine = data
+        .filter((a) => !a.error && a.commit_sha === sha && analysisKey(a) === k)
+        .sort((x, y) => createdAt(y) - createdAt(x))[0];
+      if (!mine) {
+        unread.push(k);
+        continue;
+      }
+      const res = api(["-H", "Accept: application/sarif+json", `repos/${repo}/code-scanning/analyses/${mine.id}`]);
+      if (!res.ok) {
+        unread.push(k);
+        continue;
+      }
+      read.push(k);
+      found.push(...sarifAlerts(res.data, mine));
+    }
+    let alerts = [];
+    if (found.length) {
+      // Findings already listed by ref, or dismissed there, are not new. A
+      // finding is matched by its alert number only: a new finding can sit at
+      // a dismissed alert's rule and location. One without a number is
+      // dropped only when it repeats a listed alert, which blocks anyway.
+      const dismissed = api(["--paginate", "--slurp", `repos/${repo}/code-scanning/alerts?${query}&state=dismissed&per_page=100`]);
+      // Without the dismissed list, dismissed findings would block: fall back
+      // as for an unreadable SARIF (the ref's alerts still block).
+      if (!dismissed.ok) return { read: [], unread: [...unread, ...read], alerts: [] };
+      const dismissedNumbers = new Set((dismissed.data ?? []).flat().map((a) => a.number).filter(Number.isInteger));
+      // A listed alert covers a finding only at the same or higher severity:
+      // the commit's own analysis may rate it higher than the ref's.
+      const listedRank = new Map();
+      for (const a of listed) {
+        for (const k of [Number.isInteger(a.number) ? `#${a.number}` : null, `@${findingKey(a)}`]) {
+          if (k) listedRank.set(k, Math.max(listedRank.get(k) ?? -1, severityRank(a.severity)));
+        }
+      }
+      const best = new Map();
+      for (const a of found) {
+        if (a.number !== undefined && dismissedNumbers.has(a.number)) continue;
+        const fk = a.number !== undefined ? `#${a.number}` : `@${findingKey(a)}`;
+        if (listedRank.has(fk) && listedRank.get(fk) >= severityRank(a.severity)) continue;
+        const prev = best.get(fk);
+        if (!prev || severityRank(a.severity) > severityRank(prev.severity)) best.set(fk, a);
+      }
+      alerts = [...best.values()];
+    }
+    return { read, unread, alerts };
+  };
   const resolveMoved = (data) => {
     const keys = [...new Set([...coverage.expected, ...analysisCoverage(data, sha, ancestorShas, processingFailed).expected])];
     const { others, unresolved } = movedPast(data, sha, keys);
     if (unresolved.length) return null;
     if (others.every((c) => ancestorShas.includes(c))) {
+      // Out of order: an ancestor's scan finished after this commit's. Where
+      // the commit has its own successful analysis of a category, read that
+      // category's findings from it, so findings new in the commit still count.
+      const own = ownFindings(data, keys);
       const older = others.map((c) => c.slice(0, 12)).join(", ");
-      return { fallback: `the latest successful analyses of ${ref} are of ${older}, an ancestor of ${sha.slice(0, 12)}, so its open alerts describe that commit; findings new in ${sha.slice(0, 12)} are not checked.` };
+      const unread = own.unread.length
+        ? ` For ${own.unread.join(", ")}, ${sha.slice(0, 12)}'s own results could not be read, so its open alerts describe that commit; findings new in ${sha.slice(0, 12)} are not checked there.`
+        : "";
+      const text = own.read.length
+        ? `the latest successful analyses of ${ref} are of ${older}, an ancestor of ${sha.slice(0, 12)} whose scan finished out of order; for ${own.read.join(", ")} the gate also read ${sha.slice(0, 12)}'s own analysis.${unread}`
+        : `the latest successful analyses of ${ref} are of ${older}, an ancestor of ${sha.slice(0, 12)}, so its open alerts describe that commit; findings new in ${sha.slice(0, 12)} are not checked.`;
+      return { fallback: text, extra: own.alerts };
     }
     if (runEvent !== "push" || runRef !== ref || !ref.startsWith("refs/heads/")) return null;
     const newer = others.filter((c) => !ancestorShas.includes(c));
@@ -655,8 +803,10 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
       // A category the partial window did not reach is unresolved, so it fails closed.
       const resolved = resolveMoved(after.data ?? []);
       if (resolved?.superseded) return resolved.superseded;
-      if (resolved?.fallback) message = withNote(resolved.fallback);
-      else return fail(`${movedText(moved)} Re-run the release from the latest commit, or use the override.`);
+      if (resolved?.fallback) {
+        message = withNote(resolved.fallback);
+        alerts.push(...resolved.extra);
+      } else return fail(`${movedText(moved)} Re-run the release from the latest commit, or use the override.`);
     }
     // Keep the alerts already read: they still block. Only the freshness
     // check fails open.
@@ -687,6 +837,7 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
         if (resolved?.superseded) return resolved.superseded;
         if (!resolved?.fallback) return fail(`${text} Re-run the release from the latest commit, or use the override.`);
         message = withNote(resolved.fallback);
+        alerts.push(...resolved.extra);
       } else {
         message = withNote(text);
       }
