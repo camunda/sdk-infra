@@ -705,6 +705,9 @@ esac
     assert.match(gh, /^pr create .*--title feat\(gen\)!: sync upstream spec/m);
     assert.match(gh, /--add-label breaking-change-approved/);
     assert.match(gh, /--add-label agent-hold/);
+    // The approval note must not claim the PR escapes the hold.
+    assert.match(gh, /^pr create .*breaking spec change\. It is still held for the review below\./m);
+    assert.doesNotMatch(gh, /instead of being held/);
   });
 
   // An open PR on an unchanged branch whose sync changed `files`, with title `title`.
