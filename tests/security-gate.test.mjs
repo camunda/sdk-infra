@@ -879,6 +879,30 @@ describe("evaluate CLI", () => {
 });
 
 describe("sarifAlerts", () => {
+  it("resolves an indexed rule in the extension its toolComponent names", () => {
+    const tool = { driver: { rules: [{ id: "d", properties: {} }] }, extensions: [{ rules: [{ id: "x", properties: { "security-severity": "9.5" } }] }] };
+    const a = sarifAlerts({ runs: [{ tool, results: [{ rule: { index: 0, toolComponent: { index: 0 } } }] }] });
+    assert.equal(a[0].rule, "x");
+    assert.equal(a[0].severity, "critical");
+  });
+
+  it("resolves a toolComponent named by name", () => {
+    const tool = { driver: { name: "CodeQL", rules: [{ id: "d" }] }, extensions: [{ name: "pack", rules: [{ id: "x", properties: { "security-severity": "8" } }] }] };
+    const a = sarifAlerts({ runs: [{ tool, results: [{ ruleId: "x", rule: { index: 0, toolComponent: { name: "pack" } } }] }] });
+    assert.equal(a[0].severity, "high");
+  });
+
+  it("keeps the driver's rule when an extension reuses its ID with a lower score", () => {
+    const tool = { driver: { rules: [{ id: "r", properties: { "security-severity": "9.5" } }] }, extensions: [{ rules: [{ id: "r", properties: { "security-severity": "2" } }] }] };
+    assert.equal(sarifAlerts({ runs: [{ tool, results: [{ ruleId: "r" }] }] })[0].severity, "critical");
+    assert.equal(sarifAlerts({ runs: [{ tool, results: [{ ruleId: "r", ruleIndex: 0 }] }] })[0].severity, "critical");
+  });
+
+  it("takes the highest score when only extensions define a bare rule ID", () => {
+    const tool = { driver: {}, extensions: [{ rules: [{ id: "r", properties: { "security-severity": "2" } }] }, { rules: [{ id: "r", properties: { "security-severity": "9.1" } }] }] };
+    assert.equal(sarifAlerts({ runs: [{ tool, results: [{ ruleId: "r" }] }] })[0].severity, "critical");
+  });
+
   it("maps security-severity scores as GitHub does", () => {
     assert.deepEqual([9.1, 9, 8.9, 7, 6.9, 4, 3.9, 0.1, 0, undefined, "x"].map(severityFromScore),
       ["critical", "critical", "high", "high", "medium", "medium", "low", "low", null, null, null]);

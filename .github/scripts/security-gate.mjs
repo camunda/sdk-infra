@@ -232,6 +232,32 @@ export function severityFromScore(score) {
 }
 
 /**
+ * The rule a SARIF result refers to. `rule.toolComponent` names the component
+ * (an index into `tool.extensions`, or a name/guid); without one the driver is
+ * meant. An index is read in that component only. A bare rule ID that the
+ * referenced component does not define, or that several components define,
+ * takes the highest `security-severity` among the matches, so an ambiguous
+ * reference cannot lower a finding's severity.
+ */
+function resolveSarifRule(res, driver, extensions) {
+  const ref = res.rule ?? {};
+  const tc = ref.toolComponent;
+  let comp = driver;
+  if (tc) {
+    if (Number.isInteger(tc.index)) comp = extensions[tc.index];
+    else comp = [driver, ...extensions].find((c) => c && ((tc.guid && c.guid === tc.guid) || (tc.name && c.name === tc.name)));
+  }
+  const index = ref.index ?? (tc ? undefined : res.ruleIndex);
+  const byIndex = Number.isInteger(index) ? comp?.rules?.[index] : undefined;
+  const id = res.ruleId ?? ref.id ?? byIndex?.id;
+  if (byIndex && (!id || byIndex.id === id || !byIndex.id)) return { id, rule: byIndex };
+  const score = (r) => Number(r?.properties?.["security-severity"]) || 0;
+  const pick = (rs) => rs.filter((r) => r && id && r.id === id).sort((a, b) => score(b) - score(a))[0];
+  const rule = pick(comp?.rules ?? []) ?? pick([driver, ...extensions].flatMap((c) => c?.rules ?? [])) ?? byIndex ?? {};
+  return { id, rule };
+}
+
+/**
  * The findings of one analysis, read from its SARIF (GET
  * /code-scanning/analyses/{id} as application/sarif+json), shaped like the
  * alerts listed by ref. Suppressed results are dropped, unless every
@@ -241,18 +267,11 @@ export function severityFromScore(score) {
 export function sarifAlerts(sarif, analysis = {}) {
   const alerts = [];
   for (const run of sarif?.runs ?? []) {
-    const rules = new Map();
-    const indexed = [];
-    for (const comp of [run.tool?.driver, ...(run.tool?.extensions ?? [])]) {
-      for (const r of comp?.rules ?? []) {
-        if (r?.id) rules.set(r.id, r);
-      }
-    }
-    for (const r of run.tool?.driver?.rules ?? []) indexed.push(r);
+    const driver = run.tool?.driver;
+    const extensions = run.tool?.extensions ?? [];
     for (const res of run.results ?? []) {
       if ((res.suppressions ?? []).some((x) => x?.status !== "rejected")) continue;
-      const id = res.ruleId ?? res.rule?.id ?? indexed[res.ruleIndex ?? res.rule?.index]?.id;
-      const rule = rules.get(id) ?? indexed[res.ruleIndex ?? res.rule?.index] ?? {};
+      const { id, rule } = resolveSarifRule(res, driver, extensions);
       const loc = res.locations?.[0]?.physicalLocation ?? {};
       // GitHub stamps each result it has matched to an alert with that alert's
       // number, which is what identifies a finding: rule and location do not.
