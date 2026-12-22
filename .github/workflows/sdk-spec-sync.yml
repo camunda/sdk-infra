@@ -607,7 +607,7 @@ jobs:
               # shellcheck disable=SC2016 # the backticks are Markdown
               # Held anyway when review-only files changed; the review section says why.
               local approved="so this PR carries \`breaking-change-approved\` instead of being held."
-              [ -z "$review" ] || approved="so this PR carries \`breaking-change-approved\` for the breaking OpenAPI change. It is still held for the review below."
+              [ -z "$review" ] || approved="so this PR carries \`breaking-change-approved\` for the breaking spec change. It is still held for the review below."
               body="$(printf '%s\n%s\n' "$body" "Breaking spec changes are accepted on \`${base}\` (the caller's \`breaking-branches\`), ${approved}")"
             fi
             if [ -n "$review" ]; then
