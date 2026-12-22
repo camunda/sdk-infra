@@ -221,6 +221,57 @@ export function movedPast(analyses, sha, keys) {
   return { moved: others[0] ?? null, others, unresolved };
 }
 
+/** GitHub's mapping of a SARIF `security-severity` score to a level. */
+export function severityFromScore(score) {
+  const n = Number(score);
+  if (score === undefined || score === null || score === "" || !Number.isFinite(n) || n <= 0) return null;
+  if (n >= 9) return "critical";
+  if (n >= 7) return "high";
+  if (n >= 4) return "medium";
+  return "low";
+}
+
+/**
+ * The findings of one analysis, read from its SARIF (GET
+ * /code-scanning/analyses/{id} as application/sarif+json), shaped like the
+ * alerts listed by ref. Suppressed results are dropped.
+ */
+export function sarifAlerts(sarif, analysis = {}) {
+  const alerts = [];
+  for (const run of sarif?.runs ?? []) {
+    const rules = new Map();
+    const indexed = [];
+    for (const comp of [run.tool?.driver, ...(run.tool?.extensions ?? [])]) {
+      for (const r of comp?.rules ?? []) {
+        if (r?.id) rules.set(r.id, r);
+      }
+    }
+    for (const r of run.tool?.driver?.rules ?? []) indexed.push(r);
+    for (const res of run.results ?? []) {
+      if (res.suppressions?.length) continue;
+      const id = res.ruleId ?? res.rule?.id ?? indexed[res.ruleIndex ?? res.rule?.index]?.id;
+      const rule = rules.get(id) ?? indexed[res.ruleIndex ?? res.rule?.index] ?? {};
+      const loc = res.locations?.[0]?.physicalLocation ?? {};
+      const alert = {
+        severity: severityFromScore(rule.properties?.["security-severity"]),
+        rule: id,
+        description: rule.shortDescription?.text,
+        path: loc.artifactLocation?.uri,
+        line: loc.region?.startLine,
+        message: [...new Set((res.message?.text ?? "").split("\n").map((l) => l.trim()).filter(Boolean))].join(" "),
+        commit: analysis.commit_sha,
+        category: analysis.category,
+      };
+      for (const k of Object.keys(alert)) if (alert[k] === undefined || alert[k] === null || alert[k] === "") delete alert[k];
+      if (!alert.severity) alert.severity = null;
+      alerts.push(alert);
+    }
+  }
+  return alerts;
+}
+
+const findingKey = (a) => `${a.rule ?? ""}|${a.path ?? ""}|${a.line ?? ""}`;
+
 function severityRank(severity) {
   return SEVERITIES.indexOf((severity ?? "").toLowerCase());
 }
@@ -580,6 +631,7 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
     for (const k of Object.keys(alert)) if (alert[k] === undefined || alert[k] === "") delete alert[k];
     return alert;
   });
+  const listed = alerts;
 
   // The categories whose alerts must describe this commit or an accepted
   // fallback: those that analysed it, and those GitHub failed to process.
@@ -615,13 +667,72 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
   // Resolved over every expected category, not just those that analysed the
   // commit: after a timeout, a category that never did could have moved
   // anywhere. Any unresolved category fails closed.
+  const ownFindings = (data, keys) => {
+    const newest = new Map();
+    for (const a of data) {
+      if (a.error) continue;
+      const k = analysisKey(a);
+      if (!newest.has(k) || createdAt(a) > createdAt(newest.get(k))) newest.set(k, a);
+    }
+    const read = [];
+    const unread = [];
+    const found = [];
+    for (const k of keys) {
+      if (newest.get(k)?.commit_sha === sha) continue;
+      const mine = data
+        .filter((a) => !a.error && a.commit_sha === sha && analysisKey(a) === k)
+        .sort((x, y) => createdAt(y) - createdAt(x))[0];
+      if (!mine) {
+        unread.push(k);
+        continue;
+      }
+      const res = api(["-H", "Accept: application/sarif+json", `repos/${repo}/code-scanning/analyses/${mine.id}`]);
+      if (!res.ok) {
+        unread.push(k);
+        continue;
+      }
+      read.push(k);
+      found.push(...sarifAlerts(res.data, mine));
+    }
+    let alerts = [];
+    if (found.length) {
+      // Findings already listed by ref, or dismissed there, are not new.
+      const dismissed = api(["--paginate", "--slurp", `repos/${repo}/code-scanning/alerts?${query}&state=dismissed&per_page=100`]);
+      const known = new Set([
+        ...listed.map(findingKey),
+        ...(dismissed.ok ? (dismissed.data ?? []).flat() : []).map((a) => findingKey({
+          rule: a.rule?.id ?? a.rule?.name,
+          path: a.most_recent_instance?.location?.path,
+          line: a.most_recent_instance?.location?.start_line,
+        })),
+      ]);
+      const seenKeys = new Set();
+      alerts = found.filter((a) => {
+        const fk = findingKey(a);
+        if (known.has(fk) || seenKeys.has(fk)) return false;
+        seenKeys.add(fk);
+        return true;
+      });
+    }
+    return { read, unread, alerts };
+  };
   const resolveMoved = (data) => {
     const keys = [...new Set([...coverage.expected, ...analysisCoverage(data, sha, ancestorShas, processingFailed).expected])];
     const { others, unresolved } = movedPast(data, sha, keys);
     if (unresolved.length) return null;
     if (others.every((c) => ancestorShas.includes(c))) {
+      // Out of order: an ancestor's scan finished after this commit's. Where
+      // the commit has its own successful analysis of a category, read that
+      // category's findings from it, so findings new in the commit still count.
+      const own = ownFindings(data, keys);
       const older = others.map((c) => c.slice(0, 12)).join(", ");
-      return { fallback: `the latest successful analyses of ${ref} are of ${older}, an ancestor of ${sha.slice(0, 12)}, so its open alerts describe that commit; findings new in ${sha.slice(0, 12)} are not checked.` };
+      const unread = own.unread.length
+        ? ` For ${own.unread.join(", ")}, ${sha.slice(0, 12)}'s own results could not be read, so its open alerts describe that commit; findings new in ${sha.slice(0, 12)} are not checked there.`
+        : "";
+      const text = own.read.length
+        ? `the latest successful analyses of ${ref} are of ${older}, an ancestor of ${sha.slice(0, 12)} whose scan finished out of order; for ${own.read.join(", ")} the gate also read ${sha.slice(0, 12)}'s own analysis.${unread}`
+        : `the latest successful analyses of ${ref} are of ${older}, an ancestor of ${sha.slice(0, 12)}, so its open alerts describe that commit; findings new in ${sha.slice(0, 12)} are not checked.`;
+      return { fallback: text, extra: own.alerts };
     }
     if (runEvent !== "push" || runRef !== ref || !ref.startsWith("refs/heads/")) return null;
     const newer = others.filter((c) => !ancestorShas.includes(c));
@@ -655,8 +766,10 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
       // A category the partial window did not reach is unresolved, so it fails closed.
       const resolved = resolveMoved(after.data ?? []);
       if (resolved?.superseded) return resolved.superseded;
-      if (resolved?.fallback) message = withNote(resolved.fallback);
-      else return fail(`${movedText(moved)} Re-run the release from the latest commit, or use the override.`);
+      if (resolved?.fallback) {
+        message = withNote(resolved.fallback);
+        alerts.push(...resolved.extra);
+      } else return fail(`${movedText(moved)} Re-run the release from the latest commit, or use the override.`);
     }
     // Keep the alerts already read: they still block. Only the freshness
     // check fails open.
@@ -687,6 +800,7 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
         if (resolved?.superseded) return resolved.superseded;
         if (!resolved?.fallback) return fail(`${text} Re-run the release from the latest commit, or use the override.`);
         message = withNote(resolved.fallback);
+        alerts.push(...resolved.extra);
       } else {
         message = withNote(text);
       }

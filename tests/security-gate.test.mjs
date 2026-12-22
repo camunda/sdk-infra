@@ -18,6 +18,8 @@ import {
   collectCodeScanning,
   evaluate,
   movedPast,
+  sarifAlerts,
+  severityFromScore,
 } from "../.github/scripts/security-gate.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -38,6 +40,7 @@ const analysis = (commit_sha, category, minutes, error = "") => ({
   tool: { name: "CodeQL" },
   created_at: new Date(T0 + minutes * 60_000).toISOString(),
   error,
+  id: `${commit_sha.slice(0, 1)}-${category}-${minutes}`,
 });
 
 const base = {
@@ -573,10 +576,63 @@ describe("collectCodeScanning", () => {
     assert.match(r.message, /moved on to c{12}/);
   });
 
-  it("falls back with a warning when an ancestor's analysis finished after the commit's", async () => {
-    // Two pushes a minute apart: PREV's scan finished after SHA's, so the
-    // ref's alerts describe PREV until the next push. Waiting cannot help.
+  // SARIF of SHA's own js analysis: one finding already listed by ref (js/xss
+  // at a.ts:1), one dismissed there, one new, one suppressed, one quality rule.
+  const ownSarif = {
+    runs: [{
+      tool: { driver: { rules: [
+        { id: "js/xss", properties: { "security-severity": "6.1" } },
+        { id: "js/sql-injection", shortDescription: { text: "SQL injection" }, properties: { "security-severity": "8.8" } },
+        { id: "js/unused", properties: {} },
+      ] } },
+      results: [
+        { ruleId: "js/xss", locations: [{ physicalLocation: { artifactLocation: { uri: "a.ts" }, region: { startLine: 1 } } }], message: { text: "xss" } },
+        { ruleId: "js/xss", locations: [{ physicalLocation: { artifactLocation: { uri: "d.ts" }, region: { startLine: 3 } } }], message: { text: "dismissed" } },
+        { ruleIndex: 1, locations: [{ physicalLocation: { artifactLocation: { uri: "b.ts" }, region: { startLine: 7 } } }], message: { text: "new\nnew" } },
+        { ruleId: "js/sql-injection", suppressions: [{ kind: "inSource" }], locations: [{ physicalLocation: { artifactLocation: { uri: "c.ts" }, region: { startLine: 2 } } }] },
+        { ruleId: "js/unused", locations: [{ physicalLocation: { artifactLocation: { uri: "e.ts" }, region: { startLine: 4 } } }] },
+      ],
+    }],
+  };
+  const listedAlerts = [[{ number: 4, rule: { id: "js/xss", security_severity_level: "high" }, html_url: "u", most_recent_instance: { location: { path: "a.ts", start_line: 1 } } }]];
+  const dismissedAlerts = [[{ number: 5, rule: { id: "js/xss" }, most_recent_instance: { location: { path: "d.ts", start_line: 3 } } }]];
+  const outOfOrder = (sarif) => {
     const { api } = fakeApi([done, [analysis(PREV, "js", 40), ...done]]);
+    const calls = [];
+    return {
+      calls,
+      api: (args) => {
+        const path = args.at(-1);
+        if (path.includes("/code-scanning/analyses/")) {
+          calls.push(args);
+          return sarif;
+        }
+        if (path.includes("/alerts")) return { ok: true, data: path.includes("state=dismissed") ? dismissedAlerts : listedAlerts };
+        return api(args);
+      },
+    };
+  };
+
+  it("reads the commit's own analysis when an ancestor's analysis finished after the commit's", async () => {
+    // Two pushes a minute apart: PREV's scan finished after SHA's, so the
+    // ref's alerts describe PREV until the next push. SHA's own results add
+    // the findings new in it.
+    const { api, calls } = outOfOrder({ ok: true, data: ownSarif });
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api });
+    assert.equal(r.status, "ok", r.message);
+    assert.match(r.message, /an ancestor of a{12} whose scan finished out of order; for CodeQL\|js the gate also read a{12}'s own analysis/);
+    assert.doesNotMatch(r.message, /not checked/);
+    assert.deepEqual(calls[0], ["-H", "Accept: application/sarif+json", `repos/camunda/x/code-scanning/analyses/a-js-30`]);
+    assert.equal(r.alerts.length, 3, JSON.stringify(r.alerts));
+    assert.equal(r.alerts[0].number, 4, "the ancestor's alerts still block");
+    assert.deepEqual(r.alerts[1], { severity: "high", rule: "js/sql-injection", description: "SQL injection", path: "b.ts", line: 7, message: "new", commit: SHA, category: "js" });
+    assert.equal(r.alerts[2].severity, null, "quality rules carry no severity");
+    const verdict = evaluate({ mode: "enforce", threshold: "high", alertTypes: "code-scanning", ref: "refs/heads/main", sha: SHA, today: "2026-12-01" }, { "code-scanning": r });
+    assert.ok(verdict.blocked);
+  });
+
+  it("falls back with a warning when the commit's own results cannot be read", async () => {
+    const { api } = outOfOrder({ ok: false, status: 500, message: "boom" });
     const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api });
     assert.equal(r.status, "ok", r.message);
     assert.equal(r.alerts.length, 1, "the ancestor's alerts still block");
@@ -771,5 +827,17 @@ describe("evaluate CLI", () => {
     });
     assert.equal(r.status, 0, r.stdout + r.stderr);
     assert.match(r.stdout, /Not checked \(infrastructure error\): Secret scanning: the collect job did not complete/);
+  });
+});
+
+describe("sarifAlerts", () => {
+  it("maps security-severity scores as GitHub does", () => {
+    assert.deepEqual([9.1, 9, 8.9, 7, 6.9, 4, 3.9, 0.1, 0, undefined, "x"].map(severityFromScore),
+      ["critical", "critical", "high", "high", "medium", "medium", "low", "low", null, null, null]);
+  });
+
+  it("resolves rules from tool extensions", () => {
+    const a = sarifAlerts({ runs: [{ tool: { driver: {}, extensions: [{ rules: [{ id: "r", properties: { "security-severity": "9.5" } }] }] }, results: [{ ruleId: "r" }] }] });
+    assert.deepEqual(a, [{ severity: "critical", rule: "r" }]);
   });
 });
