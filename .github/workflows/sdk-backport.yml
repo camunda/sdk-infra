@@ -313,9 +313,12 @@ jobs:
               "$target" "$target" "$branch" "$target" "$commit" "$branch")
             steps+=$'\n'
           done <<< "$failed"
+          # shellcheck disable=SC2016 # backticks in single quotes are Markdown
           targets=$(sed 's/.*/`&`/' <<< "$failed" | paste -sd, - | sed 's/,/, /g')
+          # shellcheck disable=SC2016 # backticks in single quotes are Markdown
           files=$(sed 's/.*/- `&`/' <<< "$workflows")
-          body=$(printf 'The backport to %s failed: #%s changes workflow files, and the `camunda-sdk-automation` app has no `workflows` permission, so GitHub refuses its pushes to them; this is the likely cause (check the [run](%s) log for `refusing to allow a GitHub App`):\n\n%s\n\nBackport it by hand (resolve any conflicts after the cherry-pick), then open a PR against the target branch:\n\n```sh%s```\n\n([run](%s))' \
+          # shellcheck disable=SC2016 # backticks in single quotes are Markdown
+          body=$(printf 'The backport to %s failed: #%s changes workflow files, and the `camunda-sdk-automation` app has no `workflows` permission, so GitHub refuses its pushes to them; this is the likely cause (check the [run](%s) log for `refusing to allow a GitHub App`):\n\n%s\n\nBackport it by hand (resolve any conflicts after the cherry-pick), then, before opening a PR against the target branch, apply what the automated backport would have: run the target branch'"'"'s `post-cherry-pick` adaptation from its `.github/backport.yml` and regenerate its generated paths there (restore them from the target branch, then run its `regenerate` commands), committing each step:\n\n```sh%s```\n\n([run](%s))' \
             "$targets" "$SOURCE_PR" "$RUN_URL" "$files" "$steps" "$RUN_URL")
           gh pr comment "$SOURCE_PR" --repo "$GITHUB_REPOSITORY" --body "$body" \
             || echo "::error::Could not comment on #${SOURCE_PR}."
