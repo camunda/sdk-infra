@@ -241,7 +241,7 @@ publish job `needs`. The points below are deliberate:
     consecutive pushes concurrently, finishing in any order). The ref's alerts
     still block, and for each such category the gate also reads the published
     commit's own analysis as SARIF (`GET /code-scanning/analyses/{id}`) and adds
-    its unsuppressed findings, less those listed or dismissed on the ref.
+    its unsuppressed findings, less those whose alert number (SARIF `github/alertNumber`) is listed or dismissed on the ref; a finding without one is dropped only when it repeats a listed alert's rule and location.
     Severity comes from each rule's `security-severity`, as GitHub maps it.
     A category the commit never analysed, or whose SARIF cannot be read, falls
     back with a warning, as on a timeout: findings new there are not checked.

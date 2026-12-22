@@ -252,7 +252,11 @@ export function sarifAlerts(sarif, analysis = {}) {
       const id = res.ruleId ?? res.rule?.id ?? indexed[res.ruleIndex ?? res.rule?.index]?.id;
       const rule = rules.get(id) ?? indexed[res.ruleIndex ?? res.rule?.index] ?? {};
       const loc = res.locations?.[0]?.physicalLocation ?? {};
+      // GitHub stamps each result it has matched to an alert with that alert's
+      // number, which is what identifies a finding: rule and location do not.
+      const number = res.properties?.["github/alertNumber"];
       const alert = {
+        number: Number.isInteger(number) ? number : undefined,
         severity: severityFromScore(rule.properties?.["security-severity"]),
         rule: id,
         description: rule.shortDescription?.text,
@@ -696,20 +700,21 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
     }
     let alerts = [];
     if (found.length) {
-      // Findings already listed by ref, or dismissed there, are not new.
+      // Findings already listed by ref, or dismissed there, are not new. A
+      // finding is matched by its alert number only: a new finding can sit at
+      // a dismissed alert's rule and location. One without a number is
+      // dropped only when it repeats a listed alert, which blocks anyway.
       const dismissed = api(["--paginate", "--slurp", `repos/${repo}/code-scanning/alerts?${query}&state=dismissed&per_page=100`]);
-      const known = new Set([
-        ...listed.map(findingKey),
-        ...(dismissed.ok ? (dismissed.data ?? []).flat() : []).map((a) => findingKey({
-          rule: a.rule?.id ?? a.rule?.name,
-          path: a.most_recent_instance?.location?.path,
-          line: a.most_recent_instance?.location?.start_line,
-        })),
-      ]);
+      const knownNumbers = new Set([
+        ...listed.map((a) => a.number),
+        ...(dismissed.ok ? (dismissed.data ?? []).flat() : []).map((a) => a.number),
+      ].filter(Number.isInteger));
+      const listedKeys = new Set(listed.map(findingKey));
       const seenKeys = new Set();
       alerts = found.filter((a) => {
-        const fk = findingKey(a);
-        if (known.has(fk) || seenKeys.has(fk)) return false;
+        const known = a.number !== undefined ? knownNumbers.has(a.number) : listedKeys.has(findingKey(a));
+        const fk = a.number !== undefined ? `#${a.number}` : findingKey(a);
+        if (known || seenKeys.has(fk)) return false;
         seenKeys.add(fk);
         return true;
       });

@@ -586,8 +586,8 @@ describe("collectCodeScanning", () => {
         { id: "js/unused", properties: {} },
       ] } },
       results: [
-        { ruleId: "js/xss", locations: [{ physicalLocation: { artifactLocation: { uri: "a.ts" }, region: { startLine: 1 } } }], message: { text: "xss" } },
-        { ruleId: "js/xss", locations: [{ physicalLocation: { artifactLocation: { uri: "d.ts" }, region: { startLine: 3 } } }], message: { text: "dismissed" } },
+        { ruleId: "js/xss", locations: [{ physicalLocation: { artifactLocation: { uri: "a.ts" }, region: { startLine: 1 } } }], message: { text: "xss" }, properties: { "github/alertNumber": 4 } },
+        { ruleId: "js/xss", locations: [{ physicalLocation: { artifactLocation: { uri: "d.ts" }, region: { startLine: 3 } } }], message: { text: "dismissed" }, properties: { "github/alertNumber": 5 } },
         { ruleIndex: 1, locations: [{ physicalLocation: { artifactLocation: { uri: "b.ts" }, region: { startLine: 7 } } }], message: { text: "new\nnew" } },
         { ruleId: "js/sql-injection", suppressions: [{ kind: "inSource" }], locations: [{ physicalLocation: { artifactLocation: { uri: "c.ts" }, region: { startLine: 2 } } }] },
         { ruleId: "js/unused", locations: [{ physicalLocation: { artifactLocation: { uri: "e.ts" }, region: { startLine: 4 } } }] },
@@ -629,6 +629,21 @@ describe("collectCodeScanning", () => {
     assert.equal(r.alerts[2].severity, null, "quality rules carry no severity");
     const verdict = evaluate({ mode: "enforce", threshold: "high", alertTypes: "code-scanning", ref: "refs/heads/main", sha: SHA, today: "2026-12-01" }, { "code-scanning": r });
     assert.ok(verdict.blocked);
+  });
+
+  it("keeps a new finding at a dismissed alert's rule and location", async () => {
+    // Same rule, path and line as dismissed alert 5, but a different alert
+    // (or none yet): location alone does not prove it was dismissed.
+    for (const properties of [{ "github/alertNumber": 9 }, undefined]) {
+      const sarif = { runs: [{ tool: ownSarif.runs[0].tool, results: [
+        { ruleId: "js/xss", locations: [{ physicalLocation: { artifactLocation: { uri: "d.ts" }, region: { startLine: 3 } } }], message: { text: "new here" }, properties },
+      ] }] };
+      const { api } = outOfOrder({ ok: true, data: sarif });
+      const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api });
+      assert.equal(r.status, "ok", r.message);
+      assert.equal(r.alerts.length, 2, JSON.stringify(r.alerts));
+      assert.equal(r.alerts[1].path, "d.ts");
+    }
   });
 
   it("falls back with a warning when the commit's own results cannot be read", async () => {
