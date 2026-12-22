@@ -18,3 +18,6 @@ paths:
       # instead of each new one cancelling the pending one. actionlint 1.7.12 predates
       # it. Remove this once actionlint knows the key.
       - 'unexpected key "queue" for "concurrency" section'
+      # `job.workflow_sha` (the commit of the reusable workflow that defines the job) is
+      # newer than actionlint 1.7.12's job context. Remove this once actionlint knows it.
+      - 'property "workflow_sha" is not defined in object type'
