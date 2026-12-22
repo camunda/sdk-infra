@@ -85,9 +85,9 @@ on:
         default: '${pull_title} (backport #${pull_number} to ${target_branch})'
         type: string
       sdk-infra-ref:
-        description: 'Ref of camunda/sdk-infra to load shared actions and scripts from.'
+        description: 'Ref of camunda/sdk-infra to load shared actions and scripts from. Empty (default): the commit this reusable workflow was loaded from (job.workflow_sha), so a SHA-pinned caller runs helpers from that same commit.'
         required: false
-        default: 'v1'
+        default: ''
         type: string
       runs-on:
         required: false
@@ -342,7 +342,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           repository: camunda/sdk-infra
-          ref: ${{ inputs.sdk-infra-ref }}
+          ref: ${{ inputs.sdk-infra-ref || job.workflow_sha }}
           path: .sdk-infra
           persist-credentials: false
 
@@ -560,7 +560,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           repository: camunda/sdk-infra
-          ref: ${{ inputs.sdk-infra-ref }}
+          ref: ${{ inputs.sdk-infra-ref || job.workflow_sha }}
           path: .sdk-infra
           persist-credentials: false
 

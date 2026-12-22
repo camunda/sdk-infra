@@ -327,3 +327,20 @@ test('agent workflows read .github/sdk-agent.yml from a trusted ref before the a
     assert.doesNotMatch(text, /^\s+VERIFY_(COMMANDS|ARTIFACTS): \$\{\{ inputs\./m, `${name}: job env must not bypass the resolve step`);
   }
 });
+
+test('sdk-infra helper checkouts default to the reusable workflow\'s own commit, not a moving tag', () => {
+  // A caller pins `uses: camunda/sdk-infra/...@<sha>`; the helper scripts must come
+  // from that same commit (camunda/sdk-infra#154). `job.workflow_sha` is the commit
+  // of the reusable workflow that defines the job (github.workflow_sha is the caller's).
+  let seen = 0;
+  for (const name of all) {
+    const text = code(read(name));
+    for (const m of text.matchAll(/^\s+ref: \$\{\{ inputs\.sdk-infra-ref( \|\| job\.workflow_sha)? \}\}$/gm)) {
+      seen++;
+      assert.ok(m[1], `${name}: an sdk-infra checkout must fall back to job.workflow_sha`);
+    }
+    const input = text.match(/^      sdk-infra-ref:\n(?:        .*\n)*?        default: (.*)$/m);
+    if (input) assert.equal(input[1], "''", `${name}: sdk-infra-ref must default to empty`);
+  }
+  assert.ok(seen >= 10, 'expected the sdk-infra helper checkouts');
+});

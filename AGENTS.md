@@ -319,7 +319,10 @@ Five design points are load-bearing and should not be undone casually:
 - **`sdk-infra-ref`.** `uses:` cannot take an expression for its ref, so a branch build
   of a reusable workflow would still load `@v1` composite actions. The workflows instead
   check `camunda/sdk-infra` out at `inputs.sdk-infra-ref` into `.sdk-infra/` and use it
-  locally. Set `sdk-infra-ref` in a caller to test a branch end to end. The checkout is
+  locally. Left empty (the default), it is `job.workflow_sha`: the commit the reusable
+  workflow itself was loaded from, so a caller pinned to `@<sha>` runs helpers from that
+  same commit, not from wherever `v1` points (camunda/sdk-infra#154). Set `sdk-infra-ref`
+  in a caller only to test a branch end to end. The checkout is
   added to `.git/info/exclude` so it does not register as an untracked file.
 - **The bot-review path is a `schedule` sweep, not `pull_request_review`.** GitHub parks
   every run whose triggering actor is `Copilot` at `action_required` until a human

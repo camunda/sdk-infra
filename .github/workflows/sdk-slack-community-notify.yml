@@ -139,9 +139,9 @@ on:
         default: false
         type: boolean
       sdk-infra-ref:
-        description: 'Ref of camunda/sdk-infra to load the sweep script from.'
+        description: 'Ref of camunda/sdk-infra to load the sweep script from. Empty (default): the commit this reusable workflow was loaded from (job.workflow_sha), so a SHA-pinned caller runs helpers from that same commit.'
         required: false
-        default: 'v1'
+        default: ''
         type: string
     secrets:
       slack-webhook-url:
@@ -607,7 +607,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           repository: camunda/sdk-infra
-          ref: ${{ inputs.sdk-infra-ref }}
+          ref: ${{ inputs.sdk-infra-ref || job.workflow_sha }}
           path: .sdk-infra
           persist-credentials: false
 
