@@ -239,16 +239,19 @@ export function severityFromScore(score) {
  * takes the highest `security-severity` among the matches, so an ambiguous
  * reference cannot lower a finding's severity.
  */
+const isIndex = (i) => Number.isInteger(i) && i >= 0;
+
 function resolveSarifRule(res, driver, extensions) {
   const ref = res.rule ?? {};
   const tc = ref.toolComponent;
   let comp = driver;
   if (tc) {
-    if (Number.isInteger(tc.index)) comp = extensions[tc.index];
+    // SARIF uses -1 for "no index": resolve such a reference by name/guid.
+    if (isIndex(tc.index)) comp = extensions[tc.index];
     else comp = [driver, ...extensions].find((c) => c && ((tc.guid && c.guid === tc.guid) || (tc.name && c.name === tc.name)));
   }
-  const index = ref.index ?? (tc ? undefined : res.ruleIndex);
-  const byIndex = Number.isInteger(index) ? comp?.rules?.[index] : undefined;
+  const index = isIndex(ref.index) ? ref.index : tc ? undefined : res.ruleIndex;
+  const byIndex = isIndex(index) ? comp?.rules?.[index] : undefined;
   const id = res.ruleId ?? ref.id ?? byIndex?.id;
   if (byIndex && (!id || byIndex.id === id || !byIndex.id)) return { id, rule: byIndex };
   const score = (r) => Number(r?.properties?.["security-severity"]) || 0;

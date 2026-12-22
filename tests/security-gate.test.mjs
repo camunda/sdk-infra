@@ -892,6 +892,14 @@ describe("sarifAlerts", () => {
     assert.equal(a[0].severity, "high");
   });
 
+  it("treats the -1 index sentinel as unspecified", () => {
+    const tool = { driver: { name: "CodeQL", rules: [{ id: "d" }] }, extensions: [{ name: "o", rules: [] }, { name: "pack", rules: [{ id: "x", properties: { "security-severity": "9.5" } }] }] };
+    const one = (r) => sarifAlerts({ runs: [{ tool, results: [r] }] })[0];
+    assert.equal(one({ rule: { index: 0, toolComponent: { name: "pack", index: -1 } } }).severity, "critical");
+    assert.equal(one({ ruleId: "x", rule: { index: -1, toolComponent: { name: "pack", index: -1 } } }).severity, "critical");
+    assert.equal(one({ ruleId: "x", ruleIndex: -1 }).severity, "critical");
+  });
+
   it("keeps the driver's rule when an extension reuses its ID with a lower score", () => {
     const tool = { driver: { rules: [{ id: "r", properties: { "security-severity": "9.5" } }] }, extensions: [{ rules: [{ id: "r", properties: { "security-severity": "2" } }] }] };
     assert.equal(sarifAlerts({ runs: [{ tool, results: [{ ruleId: "r" }] }] })[0].severity, "critical");
