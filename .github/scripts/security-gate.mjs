@@ -234,7 +234,9 @@ export function severityFromScore(score) {
 /**
  * The findings of one analysis, read from its SARIF (GET
  * /code-scanning/analyses/{id} as application/sarif+json), shaped like the
- * alerts listed by ref. Suppressed results are dropped.
+ * alerts listed by ref. Suppressed results are dropped, unless every
+ * suppression is rejected (SARIF: a rejected suppression leaves the result
+ * active; one with no status is accepted).
  */
 export function sarifAlerts(sarif, analysis = {}) {
   const alerts = [];
@@ -248,7 +250,7 @@ export function sarifAlerts(sarif, analysis = {}) {
     }
     for (const r of run.tool?.driver?.rules ?? []) indexed.push(r);
     for (const res of run.results ?? []) {
-      if (res.suppressions?.length) continue;
+      if ((res.suppressions ?? []).some((x) => x?.status !== "rejected")) continue;
       const id = res.ruleId ?? res.rule?.id ?? indexed[res.ruleIndex ?? res.rule?.index]?.id;
       const rule = rules.get(id) ?? indexed[res.ruleIndex ?? res.rule?.index] ?? {};
       const loc = res.locations?.[0]?.physicalLocation ?? {};
@@ -705,19 +707,24 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
       // a dismissed alert's rule and location. One without a number is
       // dropped only when it repeats a listed alert, which blocks anyway.
       const dismissed = api(["--paginate", "--slurp", `repos/${repo}/code-scanning/alerts?${query}&state=dismissed&per_page=100`]);
-      const knownNumbers = new Set([
-        ...listed.map((a) => a.number),
-        ...(dismissed.ok ? (dismissed.data ?? []).flat() : []).map((a) => a.number),
-      ].filter(Number.isInteger));
-      const listedKeys = new Set(listed.map(findingKey));
-      const seenKeys = new Set();
-      alerts = found.filter((a) => {
-        const known = a.number !== undefined ? knownNumbers.has(a.number) : listedKeys.has(findingKey(a));
-        const fk = a.number !== undefined ? `#${a.number}` : findingKey(a);
-        if (known || seenKeys.has(fk)) return false;
-        seenKeys.add(fk);
-        return true;
-      });
+      const dismissedNumbers = new Set((dismissed.ok ? (dismissed.data ?? []).flat() : []).map((a) => a.number).filter(Number.isInteger));
+      // A listed alert covers a finding only at the same or higher severity:
+      // the commit's own analysis may rate it higher than the ref's.
+      const listedRank = new Map();
+      for (const a of listed) {
+        for (const k of [Number.isInteger(a.number) ? `#${a.number}` : null, `@${findingKey(a)}`]) {
+          if (k) listedRank.set(k, Math.max(listedRank.get(k) ?? -1, severityRank(a.severity)));
+        }
+      }
+      const best = new Map();
+      for (const a of found) {
+        if (a.number !== undefined && dismissedNumbers.has(a.number)) continue;
+        const fk = a.number !== undefined ? `#${a.number}` : `@${findingKey(a)}`;
+        if (listedRank.has(fk) && listedRank.get(fk) >= severityRank(a.severity)) continue;
+        const prev = best.get(fk);
+        if (!prev || severityRank(a.severity) > severityRank(prev.severity)) best.set(fk, a);
+      }
+      alerts = [...best.values()];
     }
     return { read, unread, alerts };
   };

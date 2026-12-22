@@ -627,8 +627,41 @@ describe("collectCodeScanning", () => {
     assert.equal(r.alerts[0].number, 4, "the ancestor's alerts still block");
     assert.deepEqual(r.alerts[1], { severity: "high", rule: "js/sql-injection", description: "SQL injection", path: "b.ts", line: 7, message: "new", commit: SHA, category: "js" });
     assert.equal(r.alerts[2].severity, null, "quality rules carry no severity");
-    const verdict = evaluate({ mode: "enforce", threshold: "high", alertTypes: "code-scanning", ref: "refs/heads/main", sha: SHA, today: "2026-12-01" }, { "code-scanning": r });
+    const verdict = evaluate({ ...base, alertTypes: "code-scanning" }, { "code-scanning": r });
+    assert.deepEqual(verdict.errors, []);
     assert.ok(verdict.blocked);
+    assert.ok(verdict.blocking.some((a) => a.rule === "js/sql-injection" && a.path === "b.ts"), "the commit's own new finding blocks");
+  });
+
+  it("keeps a finding whose suppressions are all rejected", async () => {
+    const sarif = { runs: [{ tool: ownSarif.runs[0].tool, results: [
+      { ruleId: "js/sql-injection", suppressions: [{ kind: "external", status: "rejected" }], locations: [{ physicalLocation: { artifactLocation: { uri: "c.ts" }, region: { startLine: 2 } } }] },
+      { ruleId: "js/sql-injection", suppressions: [{ kind: "external", status: "rejected" }, { kind: "inSource" }], locations: [{ physicalLocation: { artifactLocation: { uri: "f.ts" }, region: { startLine: 2 } } }] },
+      { ruleId: "js/sql-injection", suppressions: [{ kind: "external", status: "underReview" }], locations: [{ physicalLocation: { artifactLocation: { uri: "g.ts" }, region: { startLine: 2 } } }] },
+    ] }] };
+    const alerts = sarifAlerts(sarif).map((a) => a.path);
+    assert.deepEqual(alerts, ["c.ts"]);
+  });
+
+  it("keeps the highest severity when deduplicating the commit's own findings", async () => {
+    // Listed alert 4 is high; the commit rates it critical. An unnumbered
+    // finding repeating it is rated critical too, and two copies of a new
+    // finding keep the higher severity.
+    const loc = (uri, line) => [{ physicalLocation: { artifactLocation: { uri }, region: { startLine: line } } }];
+    const sarif = { runs: [{ tool: { driver: { rules: [
+      { id: "js/xss", properties: { "security-severity": "9.5" } },
+      { id: "js/low", properties: { "security-severity": "5" } },
+      { id: "js/hi", properties: { "security-severity": "9.5" } },
+    ] } }, results: [
+      { ruleId: "js/xss", locations: loc("a.ts", 1), properties: { "github/alertNumber": 4 } },
+      { ruleId: "js/low", locations: loc("h.ts", 1), properties: { "github/alertNumber": 7 } },
+      { ruleId: "js/hi", locations: loc("h.ts", 1), properties: { "github/alertNumber": 7 } },
+      { ruleId: "js/xss", locations: loc("d.ts", 3), properties: { "github/alertNumber": 5 } },
+    ] }] };
+    const { api } = outOfOrder({ ok: true, data: sarif });
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api });
+    const own = r.alerts.filter((a) => a.commit === SHA);
+    assert.deepEqual(own.map((a) => [a.number, a.severity]), [[4, "critical"], [7, "critical"]], "dismissed alert 5 stays dropped");
   });
 
   it("keeps a new finding at a dismissed alert's rule and location", async () => {
