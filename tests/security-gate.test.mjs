@@ -596,7 +596,7 @@ describe("collectCodeScanning", () => {
   };
   const listedAlerts = [[{ number: 4, rule: { id: "js/xss", security_severity_level: "high" }, html_url: "u", most_recent_instance: { location: { path: "a.ts", start_line: 1 } } }]];
   const dismissedAlerts = [[{ number: 5, rule: { id: "js/xss" }, most_recent_instance: { location: { path: "d.ts", start_line: 3 } } }]];
-  const outOfOrder = (sarif) => {
+  const outOfOrder = (sarif, dismissedRes = { ok: true, data: dismissedAlerts }) => {
     const { api } = fakeApi([done, [analysis(PREV, "js", 40), ...done]]);
     const calls = [];
     return {
@@ -607,7 +607,7 @@ describe("collectCodeScanning", () => {
           calls.push(args);
           return sarif;
         }
-        if (path.includes("/alerts")) return { ok: true, data: path.includes("state=dismissed") ? dismissedAlerts : listedAlerts };
+        if (path.includes("/alerts")) return path.includes("state=dismissed") ? dismissedRes : { ok: true, data: listedAlerts };
         return api(args);
       },
     };
@@ -685,6 +685,16 @@ describe("collectCodeScanning", () => {
     assert.equal(r.status, "ok", r.message);
     assert.equal(r.alerts.length, 1, "the ancestor's alerts still block");
     assert.match(r.message, /latest successful analyses of refs\/heads\/main are of b{12}, an ancestor[\s\S]*not checked/);
+  });
+
+  it("falls back with a warning when the dismissed alerts cannot be listed", async () => {
+    const { api } = outOfOrder({ ok: true, data: ownSarif }, { ok: false, status: 500, message: "boom" });
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api });
+    assert.equal(r.status, "ok", r.message);
+    assert.deepEqual(r.alerts.filter((a) => a.commit === SHA), [], "no own findings are added");
+    assert.equal(r.alerts.length, 1, "the ancestor's alerts still block");
+    assert.equal(r.alerts[0].number, 4);
+    assert.match(r.message, /an ancestor[\s\S]*not checked/);
   });
 
   const pushRun = { runEvent: "push", runRef: "refs/heads/main" };

@@ -729,7 +729,10 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
       // a dismissed alert's rule and location. One without a number is
       // dropped only when it repeats a listed alert, which blocks anyway.
       const dismissed = api(["--paginate", "--slurp", `repos/${repo}/code-scanning/alerts?${query}&state=dismissed&per_page=100`]);
-      const dismissedNumbers = new Set((dismissed.ok ? (dismissed.data ?? []).flat() : []).map((a) => a.number).filter(Number.isInteger));
+      // Without the dismissed list, dismissed findings would block: fall back
+      // as for an unreadable SARIF (the ref's alerts still block).
+      if (!dismissed.ok) return { read: [], unread: [...unread, ...read], alerts: [] };
+      const dismissedNumbers = new Set((dismissed.data ?? []).flat().map((a) => a.number).filter(Number.isInteger));
       // A listed alert covers a finding only at the same or higher severity:
       // the commit's own analysis may rate it higher than the ref's.
       const listedRank = new Map();
