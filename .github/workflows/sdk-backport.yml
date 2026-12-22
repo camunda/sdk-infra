@@ -289,6 +289,21 @@ jobs:
             echo "::warning::Could not tell which targets failed from '${BY_TARGET}'."
             exit 0
           fi
+          # korthout also reports a target branch that does not exist as failed; that
+          # is not a refused push, so only explain targets whose branch exists.
+          existing=""
+          while read -r target; do
+            if gh api "repos/${GITHUB_REPOSITORY}/branches/${target}" --silent 2>/dev/null; then
+              existing+="${target}"$'\n'
+            else
+              echo "::notice::Target ${target} is not an existing branch; not a workflow-permission failure."
+            fi
+          done <<< "$failed"
+          failed=$(sed '/^$/d' <<< "$existing")
+          if [ -z "$failed" ]; then
+            echo "No failed target exists as a branch; nothing to add."
+            exit 0
+          fi
           commit="${SOURCE_COMMIT:-<merge commit of #${SOURCE_PR}>}"
           steps=""
           while read -r target; do
@@ -300,8 +315,8 @@ jobs:
           done <<< "$failed"
           targets=$(sed 's/.*/`&`/' <<< "$failed" | paste -sd, - | sed 's/,/, /g')
           files=$(sed 's/.*/- `&`/' <<< "$workflows")
-          body=$(printf 'The backport to %s could not be pushed: #%s changes workflow files, and the `camunda-sdk-automation` app has no `workflows` permission, so GitHub refuses its pushes to them:\n\n%s\n\nBackport it by hand (resolve any conflicts after the cherry-pick), then open a PR against the target branch:\n\n```sh%s```\n\n([run](%s))' \
-            "$targets" "$SOURCE_PR" "$files" "$steps" "$RUN_URL")
+          body=$(printf 'The backport to %s failed: #%s changes workflow files, and the `camunda-sdk-automation` app has no `workflows` permission, so GitHub refuses its pushes to them; this is the likely cause (check the [run](%s) log for `refusing to allow a GitHub App`):\n\n%s\n\nBackport it by hand (resolve any conflicts after the cherry-pick), then open a PR against the target branch:\n\n```sh%s```\n\n([run](%s))' \
+            "$targets" "$SOURCE_PR" "$RUN_URL" "$files" "$steps" "$RUN_URL")
           gh pr comment "$SOURCE_PR" --repo "$GITHUB_REPOSITORY" --body "$body" \
             || echo "::error::Could not comment on #${SOURCE_PR}."
 
