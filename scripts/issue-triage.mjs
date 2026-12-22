@@ -59,9 +59,12 @@ export function triage({ body, labels, author, team, botPattern, available }) {
 
   if (!any('found-by/')) {
     const found = pick(answer(['how was this found\\??', 'found[- ]by'], 'found[- ]by'), FOUND);
-    // People outside the SDK team are users: what they find has escaped. Team members and bots
-    // (agents, apps) must say which layer caught it, so they are flagged rather than guessed.
-    want(found.length ? found : isTeam || isBot ? [] : ['found-by/user']);
+    // People outside the SDK team are users: what they find has escaped. Team members must say
+    // which layer caught it, so they are flagged rather than guessed. Bots (agents, apps) never act
+    // on the reminder, so flagging would strand the issue unclassified: what an agent files without
+    // a Found-by line is an agent/review finding, so it defaults to found-by/review. An explicit
+    // Found-by line still wins.
+    want(found.length ? found : isTeam ? [] : isBot ? ['found-by/review'] : ['found-by/user']);
   }
   if (!any('affects/')) want(pick(answer(['(which )?release line', 'affects'], 'affects'), AFFECTS));
   if (!any('severity/')) want(pick(answer(['severity'], 'severity'), SEVERITY));
