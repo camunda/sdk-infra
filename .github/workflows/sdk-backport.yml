@@ -85,9 +85,9 @@ on:
         default: '${pull_title} (backport #${pull_number} to ${target_branch})'
         type: string
       sdk-infra-ref:
-        description: 'Ref of camunda/sdk-infra to load shared actions and scripts from.'
+        description: 'Ref of camunda/sdk-infra to load shared actions and scripts from. Empty (default): the commit this reusable workflow was loaded from (job.workflow_sha), so a SHA-pinned caller runs helpers from that same commit.'
         required: false
-        default: 'v1'
+        default: ''
         type: string
       runs-on:
         required: false
@@ -263,6 +263,66 @@ jobs:
             echo "source-commit=${source_commit}"
           } >> "$GITHUB_OUTPUT"
 
+      # The App has no `workflows` permission, so GitHub rejects any push that adds
+      # or changes a file under .github/workflows/; the action then only comments
+      # "Git push to origin failed ... with exitcode 1". When a target failed and the
+      # source PR touches workflow files, explain the cause and the manual steps.
+      - name: Explain failures caused by workflow file changes
+        if: ${{ !cancelled() && steps.backport.outputs.was_successful == 'false' }}
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          BY_TARGET: ${{ steps.backport.outputs.was_successful_by_target }}
+          SOURCE_PR: ${{ github.event.pull_request.number || github.event.issue.number }}
+          SOURCE_COMMIT: ${{ steps.prs.outputs.source-commit }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          workflows=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${SOURCE_PR}/files" \
+            --jq '.[] | select((.filename | startswith(".github/workflows/")) or ((.previous_filename // "") | startswith(".github/workflows/"))) | .filename' | sort -u)
+          if [ -z "$workflows" ]; then
+            echo "#${SOURCE_PR} changes no workflow files; nothing to add."
+            exit 0
+          fi
+          # e.g. "stable/9=true stable/10=false" (also accepts commas).
+          failed=$(tr ', ' '\n\n' <<< "$BY_TARGET" | sed -n 's/^\(.*\)=false$/\1/p')
+          if [ -z "$failed" ]; then
+            echo "::warning::Could not tell which targets failed from '${BY_TARGET}'."
+            exit 0
+          fi
+          # korthout also reports a target branch that does not exist as failed; that
+          # is not a refused push, so only explain targets whose branch exists.
+          existing=""
+          while read -r target; do
+            if gh api "repos/${GITHUB_REPOSITORY}/branches/${target}" --silent 2>/dev/null; then
+              existing+="${target}"$'\n'
+            else
+              echo "::notice::Target ${target} is not an existing branch; not a workflow-permission failure."
+            fi
+          done <<< "$failed"
+          failed=$(sed '/^$/d' <<< "$existing")
+          if [ -z "$failed" ]; then
+            echo "No failed target exists as a branch; nothing to add."
+            exit 0
+          fi
+          commit="${SOURCE_COMMIT:-<merge commit of #${SOURCE_PR}>}"
+          steps=""
+          while read -r target; do
+            branch="${BRANCH_TEMPLATE//\$\{pull_number\}/$SOURCE_PR}"
+            branch="${branch//\$\{target_branch\}/$target}"
+            steps+=$(printf '\n# %s\ngit fetch origin %s\ngit switch -C %s origin/%s\ngit cherry-pick -x %s\ngit push -u origin %s\n' \
+              "$target" "$target" "$branch" "$target" "$commit" "$branch")
+            steps+=$'\n'
+          done <<< "$failed"
+          # shellcheck disable=SC2016 # backticks in single quotes are Markdown
+          targets=$(sed 's/.*/`&`/' <<< "$failed" | paste -sd, - | sed 's/,/, /g')
+          # shellcheck disable=SC2016 # backticks in single quotes are Markdown
+          files=$(sed 's/.*/- `&`/' <<< "$workflows")
+          # shellcheck disable=SC2016 # backticks in single quotes are Markdown
+          body=$(printf 'The backport to %s failed: #%s changes workflow files, and the `camunda-sdk-automation` app has no `workflows` permission, so GitHub refuses its pushes to them; this is the likely cause (check the [run](%s) log for `refusing to allow a GitHub App`):\n\n%s\n\nBackport it by hand (resolve any conflicts after the cherry-pick), then, before opening a PR against the target branch, apply what the automated backport would have: run the target branch'"'"'s `post-cherry-pick` adaptation from its `.github/backport.yml` and regenerate its generated paths there (restore them from the target branch, then run its `regenerate` commands), committing each step:\n\n```sh%s```\n\n([run](%s))' \
+            "$targets" "$SOURCE_PR" "$RUN_URL" "$files" "$steps" "$RUN_URL")
+          gh pr comment "$SOURCE_PR" --repo "$GITHUB_REPOSITORY" --body "$body" \
+            || echo "::error::Could not comment on #${SOURCE_PR}."
+
       # korthout commits a conflicted cherry-pick as " BACKPORT-CONFLICT", which no
       # commitlint config accepts, so the backport PR's checks fail even after a person
       # resolves the conflicts. Reword it to the source PR's title (a Conventional
@@ -342,7 +402,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           repository: camunda/sdk-infra
-          ref: ${{ inputs.sdk-infra-ref }}
+          ref: ${{ inputs.sdk-infra-ref || job.workflow_sha }}
           path: .sdk-infra
           persist-credentials: false
 
@@ -560,7 +620,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           repository: camunda/sdk-infra
-          ref: ${{ inputs.sdk-infra-ref }}
+          ref: ${{ inputs.sdk-infra-ref || job.workflow_sha }}
           path: .sdk-infra
           persist-credentials: false
 

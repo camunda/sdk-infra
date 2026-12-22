@@ -48,11 +48,20 @@ test('non-bugs only get their type', () => {
   assert.deepEqual(triage({ ...base, body: 'Type: enhancement', labels: [], author: 'x' }).add, ['enhancement']);
 });
 
-test('bots and agents are read like the team: never defaulted to found-by/user', () => {
+test('bots and agents are never defaulted to found-by/user; explicit Found-by wins', () => {
   const r = triage({ ...base, body: 'Found-by: ci\nAffects: main', labels: ['bug'], author: 'copilot-swe-agent[bot]' });
   assert.deepEqual(r.add.sort(), ['affects/main', 'found-by/ci', 'needs-triage']);
   assert.deepEqual(r.missing, ['severity']);
-  assert.deepEqual(triage({ ...base, body: 'x', labels: ['bug'], author: 'renovate[bot]' }).missing, ['found-by', 'release line', 'severity']);
+});
+
+test('bot-authored bugs without a parseable Found-by default to found-by/review', () => {
+  const r = triage({ ...base, body: 'x', labels: ['bug'], author: 'renovate[bot]' });
+  assert.ok(r.add.includes('found-by/review'));
+  assert.ok(!r.add.includes('found-by/user'));
+  assert.deepEqual(r.missing, ['release line', 'severity']);
+  const u = triage({ ...base, body: 'Found-by: gut feeling\nAffects: main\nSeverity: low', labels: ['bug'], author: 'copilot-swe-agent[bot]' });
+  assert.deepEqual(u.add.sort(), ['affects/main', 'found-by/review', 'severity/low']);
+  assert.equal(u.comment, null);
 });
 
 test('labels the repo does not have are never added', () => {
