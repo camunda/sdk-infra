@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  findMissingManifests,
   analysisCoverage,
   checkOverride,
   collectCodeScanning,
@@ -241,6 +242,49 @@ describe("evaluate", () => {
   it("blocks on development-scope alerts when dependabot-scopes includes development", () => {
     const dev = ok([{ number: 50, severity: "critical", package: "tar", scope: "development" }]);
     assert.equal(evaluate({ ...base, dependabotScopes: "runtime, development" }, { ...clean, dependabot: dev }).blocked, true);
+  });
+
+  it("does not block on alerts from an ignored manifest, but lists them", () => {
+    const site = { number: 60, severity: "high", package: "domutils", scope: "runtime", manifest: "site/package-lock.json" };
+    const v = evaluate({ ...base, dependabotIgnoreManifests: "./site/package-lock.json" }, { ...clean, dependabot: ok([site]) });
+    assert.equal(v.blocked, false);
+    assert.match(v.summary, /1 in ignored manifests \(not blocking\)/);
+    assert.match(v.warnings.join("\n"), /dependabot-ignore-manifests, so they do not block: #60 domutils/);
+  });
+
+  it("still blocks the same package alerted in a checked manifest", () => {
+    const site = { number: 60, severity: "high", package: "domutils", scope: "runtime", manifest: "site/package-lock.json" };
+    const root = { ...site, number: 61, manifest: "package-lock.json" };
+    const v = evaluate({ ...base, dependabotIgnoreManifests: "site/package-lock.json" }, { ...clean, dependabot: ok([site, root]) });
+    assert.equal(v.blocked, true);
+    assert.deepEqual(v.blocking.map((a) => a.number), [61]);
+  });
+
+  it("blocks an alert with no manifest path, and matches exact paths only", () => {
+    const cfg = { ...base, dependabotIgnoreManifests: "site/package-lock.json site/*" };
+    for (const manifest of [undefined, null, "", "site/other/package-lock.json", "package-lock.json"]) {
+      assert.equal(evaluate(cfg, { ...clean, dependabot: ok([{ number: 62, severity: "high", manifest }]) }).blocked, true, String(manifest));
+    }
+  });
+
+  it("ignores nothing by default", () => {
+    const alert = { number: 63, severity: "high", manifest: "site/package-lock.json" };
+    for (const value of [undefined, "", " "]) {
+      const v = evaluate({ ...base, dependabotIgnoreManifests: value }, { ...clean, dependabot: ok([alert]) });
+      assert.equal(v.blocked, true);
+      assert.doesNotMatch(v.summary, /ignored manifests/);
+    }
+  });
+
+  it("warns about ignored manifests that match no file", () => {
+    const v = evaluate({ ...base, dependabotIgnoreManifests: "docs/old-lock.json", missingManifests: ["docs/old-lock.json"] }, clean);
+    assert.equal(v.blocked, false);
+    assert.match(v.warnings.join("\n"), /'docs\/old-lock.json' matches no file/);
+    const calls = [];
+    const api = (args) => { calls.push(args[0]); return args[0].includes("gone") ? { ok: false, status: 404 } : args[0].includes("flaky") ? { ok: false, status: 500 } : { ok: true }; };
+    assert.deepEqual(findMissingManifests({ repo: "o/r", sha: "abc", manifests: ["site/package-lock.json", "gone.json", "flaky.json"], api }), ["gone.json"]);
+    assert.equal(calls[0], "repos/o/r/contents/site/package-lock.json?ref=abc");
+    assert.deepEqual(findMissingManifests({ repo: "o/r", sha: "abc", manifests: [], api }), []);
   });
 
   it("fails closed on invalid dependabot-scopes", () => {
