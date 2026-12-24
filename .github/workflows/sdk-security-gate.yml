@@ -96,6 +96,17 @@ on:
         required: false
         default: 'runtime'
         type: string
+      dependabot-ignore-manifests:
+        description: >-
+          Manifest paths (exact, no globs; comma, space or newline separated)
+          whose Dependabot alerts do not block, for example
+          site/package-lock.json. Use only for manifests whose dependencies
+          are in no published artifact. Ignored alerts are counted and warned
+          about; an alert with no manifest path still blocks, and an entry
+          that matches no file gets a warning.
+        required: false
+        default: ''
+        type: string
       mode:
         description: >-
           enforce: findings and gate errors fail the job. report: they are
@@ -389,6 +400,9 @@ jobs:
           ALERT_TYPES: ${{ inputs.alert-types }}
           ON_MISSING_CODE_SCANNING: ${{ inputs.on-missing-code-scanning }}
           DEPENDABOT_SCOPES: ${{ inputs.dependabot-scopes }}
+          DEPENDABOT_IGNORE_MANIFESTS: ${{ inputs.dependabot-ignore-manifests }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
           OVERRIDE_REASON: ${{ inputs.override-reason }}
           OVERRIDE_EXPIRES: ${{ inputs.override-expires }}
           CODE_SCANNING_FILE: ${{ runner.temp }}/code-scanning.json

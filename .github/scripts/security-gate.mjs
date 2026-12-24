@@ -64,6 +64,27 @@ export function parseDependabotScopes(value) {
 }
 
 /**
+ * Parses `dependabot-ignore-manifests`: exact manifest paths (no globs),
+ * separated by commas, spaces or newlines. A leading `./` is dropped so
+ * `./site/package-lock.json` matches the API's `site/package-lock.json`.
+ */
+export function parseIgnoredManifests(value) {
+  const items = (value ?? "")
+    .split(/[\s,]+/)
+    .map((s) => s.trim().replace(/^(\.\/)+/, ""))
+    .filter(Boolean);
+  return [...new Set(items)];
+}
+
+/**
+ * Whether a Dependabot alert comes from an ignored manifest. An alert with no
+ * manifest path is never ignored, so it still blocks.
+ */
+export function isIgnoredManifest(alert, ignored) {
+  return typeof alert.manifest === "string" && alert.manifest !== "" && ignored.includes(alert.manifest);
+}
+
+/**
  * A Dependabot alert's scope as the gate counts it. Anything but an explicit
  * `development` counts as runtime, so a missing or new scope value still
  * blocks.
@@ -376,6 +397,13 @@ export function evaluate(config, results) {
   if (depScopes.unknown.length) errors.push(`Unknown dependabot-scopes: ${depScopes.unknown.join(", ")}. Expected any of ${DEPENDABOT_SCOPES.join(", ")}.`);
   if (!depScopes.scopes.length && !depScopes.unknown.length) errors.push("dependabot-scopes selects no scopes, so no Dependabot alert could block.");
 
+  // Manifests the repo does not publish (for example a docs site): their
+  // alerts are listed and warned about but do not block. Exact paths only.
+  const ignoredManifests = parseIgnoredManifests(config.dependabotIgnoreManifests);
+  for (const m of config.missingManifests ?? []) {
+    warnings.push(`dependabot-ignore-manifests: '${m}' matches no file in the repo at this commit. Remove the stale entry.`);
+  }
+
   const { types, unknown } = parseAlertTypes(config.alertTypes);
   if (unknown.length) errors.push(`Unknown alert-types: ${unknown.join(", ")}. Expected any of ${ALERT_TYPES.join(", ")}.`);
   if (!types.length) errors.push("alert-types selects no alert types, so the gate would check nothing.");
@@ -427,7 +455,10 @@ export function evaluate(config, results) {
     }
     let alerts = result.alerts ?? [];
     let excluded = [];
+    let ignored = [];
     if (type === "dependabot") {
+      ignored = alerts.filter((a) => isIgnoredManifest(a, ignoredManifests));
+      alerts = alerts.filter((a) => !isIgnoredManifest(a, ignoredManifests));
       excluded = alerts.filter((a) => !depScopes.scopes.includes(alertScope(a)));
       alerts = alerts.filter((a) => depScopes.scopes.includes(alertScope(a)));
     }
@@ -442,6 +473,13 @@ export function evaluate(config, results) {
       const atThreshold = classifyAlerts(type, excluded, threshold || "high").blocking;
       if (atThreshold.length) {
         warnings.push(`Dependabot: ${atThreshold.length} alert(s) at or above ${threshold} only affect ${scopes} dependencies, so they do not block: ${atThreshold.map((a) => `#${a.number} ${describeAlert(type, a)}`).join("; ")}.`);
+      }
+    }
+    if (ignored.length) {
+      parts.push(`${ignored.length} in ignored manifests (not blocking)`);
+      const atThreshold = classifyAlerts(type, ignored, threshold || "high").blocking;
+      if (atThreshold.length) {
+        warnings.push(`Dependabot: ${atThreshold.length} alert(s) at or above ${threshold} are in manifests listed in dependabot-ignore-manifests, so they do not block: ${atThreshold.map((a) => `#${a.number} ${describeAlert(type, a)}`).join("; ")}.`);
       }
     }
     rows.push([label, parts.join(", ")]);
@@ -846,6 +884,20 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
   return { status: "ok", ...(message ? { message } : {}), alerts };
 }
 
+/**
+ * The ignored manifests that do not exist at `sha`, so stale entries get a
+ * warning. Only a 404 counts as missing; any other failure is not reported,
+ * since this check only warns.
+ */
+export function findMissingManifests({ repo, sha, manifests, api = gh }) {
+  if (!repo || !manifests.length) return [];
+  return manifests.filter((m) => {
+    const path = m.split("/").map(encodeURIComponent).join("/");
+    const res = api([`repos/${repo}/contents/${path}${sha ? `?ref=${encodeURIComponent(sha)}` : ""}`, "--silent"]);
+    return !res.ok && res.status === 404;
+  });
+}
+
 // --- CLI ------------------------------------------------------------------
 
 function readResult(label, { file, json }) {
@@ -905,6 +957,8 @@ async function main(command) {
         alertTypes: env.ALERT_TYPES,
         onMissingCodeScanning: env.ON_MISSING_CODE_SCANNING,
         dependabotScopes: env.DEPENDABOT_SCOPES,
+        dependabotIgnoreManifests: env.DEPENDABOT_IGNORE_MANIFESTS,
+        missingManifests: findMissingManifests({ repo: env.REPO, sha: env.SHA, manifests: parseIgnoredManifests(env.DEPENDABOT_IGNORE_MANIFESTS) }),
         overrideReason: env.OVERRIDE_REASON,
         overrideExpires: env.OVERRIDE_EXPIRES,
         ref: normalizeRef(env.REF),

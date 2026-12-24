@@ -117,7 +117,7 @@ The currently promoted stable major is set via the `CAMUNDA_SDK_CURRENT_STABLE_M
 | `sdk-api-compat.yml` | Public-API compatibility guard for `stable/**`: `mode: pr` compares a PR with its base branch, `mode: release` with the last published release of the major; passes when no `N.x` release exists yet; `api-break-approved` label approves a break. Policy in `scripts/api-compat.sh` (tested in `tests/api-compat.test.mjs`); callers supply `language`, `setup-commands` and a `compare <old-dir> <new-dir>` command (exit 0/1/other) |
 | `sdk-api-compat-selftest.yml` | Self-test of `sdk-api-compat.yml` on PRs that change it: PR mode (base checkout, `api-break-approved` label added/removed re-evaluated) with the JS SDK's real `scripts/api-compat.ts` (pinned commit) judging `tests/fixtures/api-compat/js`. Assertions in `.github/scripts/api-compat-selftest-compare.sh`. Not callable |
 | `sdk-spec-ref-guard.yml` | Validate `SPEC_REF` overrides with expiry |
-| `sdk-security-gate.yml` | Block a release while the published ref has open code scanning, Dependabot or secret scanning alerts at or above `severity-threshold` (default `high`; secret scanning alerts always block). Only runtime-scope Dependabot alerts block by default (`dependabot-scopes`); development-scope ones are listed with a warning. Waits for code scanning to analyse the published commit; on a timeout it checks the ref's latest analysis instead. Infrastructure errors (Vault, App token, GitHub API) only warn, as "not checked"; other gate errors block like findings do. `mode: report` only warns. Hotfix override via the `SECURITY_GATE_OVERRIDE_REASON` + `SECURITY_GATE_OVERRIDE_EXPIRES` repo variables (≤30 days). Callers must grant `contents: read`, `security-events: read`, `id-token: write` (Vault, used only by the read-only `collect` job) and list the gate in the publish job's `needs` — see "The security gate" below |
+| `sdk-security-gate.yml` | Block a release while the published ref has open code scanning, Dependabot or secret scanning alerts at or above `severity-threshold` (default `high`; secret scanning alerts always block). Only runtime-scope Dependabot alerts block by default (`dependabot-scopes`); development-scope ones are listed with a warning. `dependabot-ignore-manifests` lists manifests that are not published (e.g. a docs site), whose alerts are likewise listed but do not block. Waits for code scanning to analyse the published commit; on a timeout it checks the ref's latest analysis instead. Infrastructure errors (Vault, App token, GitHub API) only warn, as "not checked"; other gate errors block like findings do. `mode: report` only warns. Hotfix override via the `SECURITY_GATE_OVERRIDE_REASON` + `SECURITY_GATE_OVERRIDE_EXPIRES` repo variables (≤30 days). Callers must grant `contents: read`, `security-events: read`, `id-token: write` (Vault, used only by the read-only `collect` job) and list the gate in the publish job's `needs` — see "The security gate" below |
 | `sdk-detect-new-ops.yml` | Detect operations missing SDK example coverage; opens per-SDK issues and a cross-linked summary (requires `SDK_ISSUE_TOKEN` secret for cross-repo issues) |
 | `scheduled-detect-new-ops.yml` | Scheduled daily check for SDK coverage gaps with cross-repo issue creation. A thin caller: it bundles the spec, then delegates to `sdk-detect-new-ops.yml` |
 | `sdk-agent-example-coverage.yml` | Resolve a `new-operations` coverage issue by running the Copilot CLI and opening a PR. Callers supply `issue-number`; `language` and `verify-commands` come from the repo's `.github/sdk-agent.yml` unless passed as inputs |
@@ -268,6 +268,13 @@ publish job `needs`. The points below are deliberate:
   `tar`, which no override reaches). They are listed, with a warning for any
   at or above the threshold. An alert with no scope, or one the gate does not
   recognise, counts as runtime.
+- **`dependabot-ignore-manifests` lists manifests that never ship** (for
+  example a docs site's `site/package-lock.json`), whose dependencies count
+  as `runtime` too. Exact paths only, empty by default, so a new manifest
+  blocks until excluded. Ignored alerts are counted and warned about; an
+  alert with no manifest path still blocks; an entry matching no file at the
+  published commit gets a warning. Use it only for manifests whose
+  dependencies are in no published artifact.
 - **Callers using `!cancelled()` or `always()`** on the publish job must add
   `needs.security-gate.result == 'success'`. Otherwise a failed or skipped
   gate does not stop the publish.
