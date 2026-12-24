@@ -122,7 +122,7 @@ The currently promoted stable major is set via the `CAMUNDA_SDK_CURRENT_STABLE_M
 | `scheduled-detect-new-ops.yml` | Scheduled daily check for SDK coverage gaps with cross-repo issue creation. A thin caller: it bundles the spec, then delegates to `sdk-detect-new-ops.yml` |
 | `sdk-agent-example-coverage.yml` | Resolve a `new-operations` coverage issue by running the Copilot CLI and opening a PR. Callers supply `issue-number`; `language` and `verify-commands` come from the repo's `.github/sdk-agent.yml` unless passed as inputs |
 | `sdk-agent-pr-followup.yml` | React to feedback on an agent-authored PR (`/agent fix` comment, failing CI, bot review) by running the Copilot CLI on the same branch. The bot-review path is a `schedule` sweep, not a `pull_request_review` trigger. A second caller job with `agent-branch-prefix: spec-sync/` lets it add examples on spec-sync PRs whose coverage check fails |
-| `sdk-agent-auto-merge.yml` | Queue an agent PR for GitHub auto-merge once it qualifies (bot author, not draft, no hold label, within `allowed-paths`, no changes requested, no unresolved threads), and withdraw it when it stops qualifying, including when a queued squash headline no longer matches the title. Runs in one concurrency group per repo, shared with spec sync's `publish` job. `merge-policy` limits which conventional types merge unattended per base (e.g. `stable/*: chore fix`); a breaking change (`!` in the title) merges only where the base's rule lists the type with its `!` (e.g. `main: chore fix feat feat!`), and a breaking-change footer in the description (read by python-semantic-release) never does. One `allowed-paths` list per call, so spec-sync PRs get their own caller job with `agent-branch-prefix: spec-sync/` |
+| `sdk-agent-auto-merge.yml` | Queue an agent PR for GitHub auto-merge once it qualifies (bot author, not draft, no hold label, within `allowed-paths`, no changes requested, no unresolved threads), and withdraw it when it stops qualifying, including when a queued squash headline no longer matches the title. Runs in one concurrency group per repo, shared with spec sync's `publish` job. `merge-policy` limits which conventional types merge unattended per base (e.g. `stable/*: chore fix`); a breaking change (`!` in the title) merges only where the base's rule lists the type with its `!` (e.g. `main: chore fix feat feat!`), and a breaking-change footer in the description (read by python-semantic-release) never does. One `allowed-paths` list per call, so spec-sync PRs get their own caller job with `agent-branch-prefix: spec-sync/`. Optional input `require-human-approval` (default `false`) additionally requires an approval, on the current head commit, from a non-bot reviewer with write/maintain/admin permission, and then merges that exact commit directly instead of arming auto-merge. The default is a policy decision tracked in camunda/sdk-infra#85 |
 | `sdk-coverage-gap-dispatch.yml` | On a CI failure whose failing *step* is the example-coverage check, send a `coverage-gap` `repository_dispatch` to `scheduled-detect-new-ops.yml` instead of touching the PR, and comment once to explain the unrelated red check. For the repos that bundle the spec live (js, python, csharp), where upstream movement reddens every open PR at once |
 | `sdk-slack-notify.yml` | Send a Slack notification when a release/publish workflow fails (requires `SLACK_SDK_ALERTS` repo secret). The message lists the failed jobs, their failed steps and each job's `##[error]` lines (for the security gate, the alerts that blocked the release), built by `.github/scripts/release-failure-summary.mjs` with log text escaped for Slack. Callers grant the notify job `actions: read` and `contents: read`; without them it falls back to the link-only message. With `slack-bot-token` + `slack-channel-id` it posts via `chat.postMessage` (webhook as fallback) and returns the message's `slack-ts`, for the analysis to reply to |
 | `sdk-release-failure-analysis.yml` | After a release failure, run the Copilot CLI on the failed jobs, their log tails and the commits since the last green run; reply to the failure message's Slack thread with the cause and next step (a webhook message of its own without a bot token). When the cause is in the repo's code, the agent may commit a fix, which is opened as a **draft** PR against the failed branch (never auto-merged: the agent auto-merge and follow-up workflows only act on `agent/example-coverage-*`) only if commitlint and the repo's verify commands (`.github/sdk-agent.yml`, or the `verify-commands` input) pass. No fix on tag runs, while an earlier `agent/release-fix-*` PR to the branch is open, without Vault secrets, with `open-fix-pr: false`, or for languages `setup-sdk-toolchain` does not support (PHP, D). Same job split as the agent workflows. Logic in `.github/scripts/release-failure-analysis.mjs`. Callers grant `contents: read`, `actions: read`, `pull-requests: read`, `copilot-requests: write`, `id-token: write` |
@@ -357,6 +357,38 @@ Untrusted text (issue bodies, comments, reviews, CI logs) reaches the prompt onl
 markers that carry a per-run nonce, framed as data the agent must not take instructions
 from. That is a mitigation, not a boundary: the job split above is what limits the damage
 if an injection works.
+
+Before the prompt is built, `.github/scripts/flag-injection.sh` scans that text and, on a
+match, a notice listing the matched *categories* (never the text) is added to the trusted
+part of the prompt, above the untrusted block, with a `::warning::` in the log. It is a
+deterministic heuristic that is easy to evade by rephrasing, so it only warns: it never
+fails or skips the run, and it must not run in the credentialed `publish` job. Keep its
+patterns precise, because CI logs legitimately mention tokens, workflows and shell
+commands and a tripwire that always fires gets ignored.
+
+`sdk-agent-auto-merge.yml` is the one place a person can be made a gate. With
+`require-human-approval: true`, `ineligible_reason()` demands an `APPROVED` review on the
+PR's *current head commit* from a `User` (not a `Bot`) whom the collaborator permission
+endpoint reports as `admin` or `write` (maintain reports as `write`). `authorAssociation`
+is deliberately not used: an org member with read-only access carries the same
+association as a maintainer. A later push makes the approval stale, and any failed lookup
+reads as "not approved". The input stays optional and off by default until
+camunda/sdk-infra#85 decides the policy; callers must not be made to pass it.
+
+With the gate on, the workflow **never arms auto-merge**. GitHub's auto-merge is
+persistent: it merges whatever the head is when the required checks go green, and a push
+by a write-capable account (the App that publishes the agent's follow-up commits) does not
+disarm it, so an approval verified for one commit would carry a later, unreviewed one. The
+`expectedHeadOid` on the enable request is checked once, at enable time, so pinning
+`--auto` would not close that window. Instead the approved commit is merged **directly**
+with `--match-head-commit <that sha>`, on the first pass where `mergeStateStatus` is
+`CLEAN` (required checks passed, nothing blocking); GitHub refuses the merge if the head
+has moved. A pass that finds the PR not yet clean does nothing and leaves it to the next
+one, and any auto-merge armed before the gate was switched on is disabled. The cost is
+latency: a merge waits for the next CI-success event or hourly sweep, and a PR whose
+state is `UNSTABLE` (a non-required check failing) or `BEHIND` is not merged. The repo
+still needs required status checks (without them `CLEAN` says nothing about CI), but no
+longer needs `allow_auto_merge` for this path.
 
 ### Build & test
 
