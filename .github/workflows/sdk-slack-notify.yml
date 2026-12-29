@@ -103,7 +103,7 @@ jobs:
         if: ${{ env.CAN_POST == 'true' }}
         # Without contents: read the checkout fails; the link-only message still goes out.
         continue-on-error: true
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: camunda/sdk-infra
           ref: ${{ inputs.sdk-infra-ref || job.workflow_sha }}
@@ -135,7 +135,7 @@ jobs:
         if: ${{ env.SLACK_WEBHOOK_URL != '' && steps.summary.outcome == 'success' && steps.bot.outcome != 'success' }}
         # If Slack rejects the detailed message, the link-only one below still goes out.
         continue-on-error: true
-        uses: slackapi/slack-github-action@03ea5433c137af7c0495bc0cad1af10403fc800c # v3.0.2
+        uses: slackapi/slack-github-action@0bc3581177d9a0f8d555e07689384b376528e8fa # v4.1.0
         with:
           webhook: ${{ secrets.slack-webhook-url }}
           webhook-type: incoming-webhook
@@ -169,7 +169,7 @@ jobs:
       # The link-only message, if the summary could not be built or Slack rejected it.
       - name: Send Slack notification (link only)
         if: ${{ env.SLACK_WEBHOOK_URL != '' && steps.bot.outcome != 'success' && steps.bot-link.outcome != 'success' && (steps.summary.outcome != 'success' || steps.detailed.outcome == 'failure') }}
-        uses: slackapi/slack-github-action@03ea5433c137af7c0495bc0cad1af10403fc800c # v3.0.2
+        uses: slackapi/slack-github-action@0bc3581177d9a0f8d555e07689384b376528e8fa # v4.1.0
         with:
           webhook: ${{ secrets.slack-webhook-url }}
           webhook-type: incoming-webhook
