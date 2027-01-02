@@ -7,7 +7,8 @@
 //                   and the last commit this workflow released successfully.
 //   payload <file>  Build the Slack reply from the agent's analysis and the
 //                   outcome of the fix attempt.
-//   pr-body <file>  Write the fix PR's body, with the analysis fenced.
+//   pr-body <file>  Write the fix PR's body, with the analysis fenced and, when
+//                   the fix changes only test files, a notice at the top.
 //   post <file>     Send a payload with chat.postMessage and print its `ts`.
 //
 // Log text and the agent's analysis are untrusted: logs can carry anything a
@@ -122,14 +123,49 @@ export function buildAnalysisPayload({ analysis, analyseResult, fix, prUrl, exis
 }
 
 /**
- * The fix PR's body. The analysis goes in a fence longer than any backtick run
+ * Paths that are certainly test code, per language that can get a fix PR. Each
+ * matches the SDK repo's layout; a path that could be product code, build
+ * configuration or a generated model (e.g. `src/testing.ts`, `vitest.config.ts`,
+ * Python's `test_*.py` outside tests/) is left out on purpose.
+ */
+const TEST_PATHS = {
+  js: [/^tests?\//, /^tests?-(integration|support)\//, /(^|\/)__tests__\//, /\.(test|spec)\.[cm]?[jt]sx?$/],
+  python: [/^tests?\//, /(^|\/)conftest\.py$/],
+  csharp: [/^tests?\//],
+  // The go tool never builds _test.go files or testdata/ into a package.
+  go: [/_test\.go$/, /(^|\/)testdata\//, /^test\//],
+  // Inline `#[cfg(test)]` modules share a file with product code, so only
+  // modules in a file of their own count.
+  rust: [/^tests\//, /(^|\/)src\/(.+\/)?([^/]+_)?tests\.rs$/],
+  java: [/^([^/]+\/)*src\/test\//],
+};
+
+/**
+ * Whether every changed path is a test file. False when there are no paths, the
+ * language is unknown, or any path is not certainly a test.
+ */
+export function isTestOnlyChange(language, paths) {
+  const patterns = Object.hasOwn(TEST_PATHS, language ?? "") ? TEST_PATHS[language] : null;
+  return Boolean(patterns && paths?.length) && paths.every((p) => patterns.some((re) => re.test(p)));
+}
+
+const TEST_ONLY_NOTICE = [
+  "> [!WARNING]",
+  "> **This fix changes only test files.** Before you merge it, confirm that the product code is correct: the failing test may have exposed a product defect that this change hides. Could a real server, network or user trigger the same behaviour, and would the product's response be acceptable?",
+  "",
+];
+
+/**
+ * The fix PR's body. `testOnly` comes from the changed paths, never from the
+ * agent's own claim. The analysis goes in a fence longer than any backtick run
  * inside it, so its text cannot mention anyone or close an issue.
  */
-export function buildPrBody({ analysis, runUrl, base }) {
+export function buildPrBody({ analysis, runUrl, base, testOnly = false }) {
   const text = String(analysis ?? "").trim() || "(no analysis written)";
   const longest = Math.max(0, ...(text.match(/`+/g) ?? []).map((r) => r.length));
   const fence = "`".repeat(Math.max(3, longest + 1));
   return [
+    ...(testOnly ? TEST_ONLY_NOTICE : []),
     `Proposed by the release failure analysis after [this \`${base}\` release failed](${runUrl}).`,
     "",
     "This is a draft because an agent wrote it unattended, after reading the failed run's logs, which are untrusted. The repo's verify commands passed on it, but they only show it builds and the tests pass: review the diff itself, and the analysis below, before marking it ready.",
@@ -260,7 +296,10 @@ async function main() {
     console.log(`Collected ${failures.length} failed job(s); last green commit: ${lastGreen ?? "none found"}.`);
     if (env.GITHUB_OUTPUT) writeFileSync(env.GITHUB_OUTPUT, `last-green-sha=${lastGreen ?? ""}\n`, { flag: "a" });
   } else if (cmd === "pr-body") {
-    writeFileSync(arg, buildPrBody({ analysis: readAnalysis(env.ANALYSIS_FILE), runUrl: env.RUN_URL, base: env.GITHUB_REF_NAME }));
+    // NUL-separated, from `git diff -z`, so no path arrives quoted.
+    const paths = readFileSync(env.CHANGED_PATHS_FILE, "utf8").split("\0").filter(Boolean);
+    const testOnly = isTestOnlyChange(env.LANGUAGE, paths);
+    writeFileSync(arg, buildPrBody({ analysis: readAnalysis(env.ANALYSIS_FILE), runUrl: env.RUN_URL, base: env.GITHUB_REF_NAME, testOnly }));
   } else if (cmd === "payload") {
     const analysis = readAnalysis(env.ANALYSIS_FILE);
     // Two forms: the thread reply, and a standalone message for the webhook,

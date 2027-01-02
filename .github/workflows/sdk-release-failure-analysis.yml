@@ -151,6 +151,7 @@ jobs:
       group: release-failure-analysis-${{ github.repository }}-${{ github.ref }}
       cancel-in-progress: false
     outputs:
+      language: ${{ steps.settings.outputs.language }}
       fix-mode: ${{ steps.mode.outputs.fix-mode }}
       existing-pr-url: ${{ steps.mode.outputs.existing-pr-url }}
       base-sha: ${{ steps.mode.outputs.base-sha }}
@@ -337,8 +338,12 @@ jobs:
           Diagnose the failure:
           - Classify it: a defect in this repository's code, tests, generated output or
             configuration; a security-gate block (open code scanning, Dependabot or
-            secret scanning alerts); a flaky test; or an infrastructure or external
-            problem (registry, network, rate limit, Vault, credentials, GitHub outage).
+            secret scanning alerts); an intermittent failure: a test defect or a product
+            defect; or an infrastructure or external problem (registry, network, rate
+            limit, Vault, credentials, GitHub outage).
+          - There are no flaky tests. For an intermittent failure, say which of the two
+            it is, with evidence from the product code that the test exercises, not only
+            from the test. If you cannot tell which, say so.
           - Use the repository, its history and the workflow files to confirm the cause.
             You may run read-only commands and the repository's build and tests. Do not
             push, re-run workflows, publish, tag, or change anything outside this
@@ -351,6 +356,8 @@ jobs:
           *Evidence:* the decisive log lines or commits, briefly.
           *Next step:* what a maintainer should do (for example re-run, merge the fix
           PR, update a secret, dismiss or fix an alert).
+          If you commit a fix that changes only tests, also include, within the limit:
+          *Product code:* why it is correct, naming the code you checked.
           State how confident you are. If you cannot tell, say so instead of guessing.
           PROMPT_BODY
             printf '\nANALYSIS_FILE: %s\n\n' "$ANALYSIS_FILE"
@@ -361,12 +368,27 @@ jobs:
             non-workflow configuration, or it is a code scanning alert you can fix in
             the code;
           - you are confident of the cause, and the fix is small and targeted.
-          Never "fix" a flaky test by deleting or skipping it, an alert by suppressing
-          or dismissing it, or a check by weakening it. Do not touch anything under
-          .github/ (the workflow cannot push workflow changes), versions, tags,
-          changelogs or release configuration, and never hand-edit generated code:
-          regenerate it with the pipeline in AGENTS.md. Infrastructure and external
-          problems get an analysis only.
+          Fix a product defect in the product code, with a regression test. Check that
+          the test fails without the fix and passes with it. If that fix is not small and
+          targeted, commit nothing: this run is then analysis only.
+
+          Before you commit a fix that changes only tests (including fixtures, fake
+          servers and test data), rule out a product defect. Read the product code
+          involved and answer: could a real server, network or user trigger the same
+          behaviour, and would the product's response be acceptable? If the response
+          would be harmful (for example a hang, a long delay, lost work or a misleading
+          error), or you are not sure, do not commit a test-only fix: fix the product as
+          above, or commit nothing and report the suspected product defect.
+
+          Never "fix" a failing test by deleting or skipping it, an alert by suppressing
+          or dismissing it, or a check by weakening it. Changing a fixture, fake server,
+          timeout or input so that it no longer triggers the behaviour that failed is
+          weakening the test too, unless you have ruled out a product defect as above.
+
+          Do not touch anything under .github/ (the workflow cannot push workflow
+          changes), versions, tags, changelogs or release configuration, and never
+          hand-edit generated code: regenerate it with the pipeline in AGENTS.md.
+          Infrastructure and external problems get an analysis only.
 
           If you fix it:
           - Commit on the current branch. Messages must pass commitlint: Conventional
@@ -596,6 +618,9 @@ jobs:
             exit 1
           fi
           echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+          # What the PR body's test-only notice is decided from. --no-renames lists both
+          # sides of a move, so product code moved into a test file still shows.
+          git diff --name-only --no-renames -z "$BASE_SHA" "$sha" > "${RUNNER_TEMP}/changed-paths"
           # The PR title: the first commit's subject, which the analyse job linted.
           git log --reverse --format=%s "${BASE_SHA}..${sha}" | head -n1 > "${RUNNER_TEMP}/pr-title.txt"
 
@@ -635,6 +660,7 @@ jobs:
           # pushed (its PR then failed or was closed) would reject the empty lease.
           BRANCH: agent/release-fix-${{ github.run_id }}-${{ github.run_attempt }}
           SHA: ${{ steps.load.outputs.sha }}
+          LANGUAGE: ${{ needs.analyse.outputs.language }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
@@ -652,6 +678,7 @@ jobs:
             "${SHA}:refs/heads/${BRANCH}"
 
           ANALYSIS_FILE="$(find "${RUNNER_TEMP}/analysis" -name analysis.md | head -n1)" \
+          CHANGED_PATHS_FILE="${RUNNER_TEMP}/changed-paths" \
             node "${GITHUB_WORKSPACE}/.sdk-infra/.github/scripts/release-failure-analysis.mjs" pr-body "${RUNNER_TEMP}/pr-body.md"
 
           # A draft: the change was written unattended by an agent that read untrusted
