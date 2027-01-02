@@ -1,13 +1,16 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, readdirSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   MAX_NOTIFICATION_LENGTH,
   buildAnalysisPayload,
   buildPrBody,
   chunk,
+  isTestOnlyChange,
   logTail,
   postMessage,
   writeContext,
@@ -87,6 +90,108 @@ test("the PR body fences the analysis beyond any backtick run in it", () => {
   const body = buildPrBody({ analysis: "Closes #1 @someone ````x````", runUrl: RUN, base: "main" });
   assert.match(body, /\n`{5}text\nCloses #1 @someone ````x````\n`{5}\n/);
   assert.match(buildPrBody({ analysis: "", runUrl: RUN, base: "main" }), /\n```text\n\(no analysis written\)\n```\n/);
+});
+
+// Paths from each SDK repo that can get a fix PR.
+const LAYOUTS = {
+  js: {
+    tests: ["tests/auth.test.ts", "tests/fixtures/server.ts", "tests-integration/setup/env.ts", "test-support/bpmn.ts", "src/runtime/retry.test.ts", "src/__tests__/helpers.ts"],
+    product: ["src/runtime/retry.ts", "src/spec-metadata.ts", "src/testing.ts"],
+    ambiguous: ["vitest.config.ts", "package.json", "hooks/post/800-generate-test-scaffolds.ts"],
+  },
+  python: {
+    tests: ["tests/acceptance/conftest.py", "tests/acceptance/contract_traces/auth.json", "tests/integration/test_worker.py", "conftest.py"],
+    product: ["runtime/job_worker.py", "generated/camunda_orchestration_sdk/api/test_connection.py"],
+    ambiguous: ["pyproject.toml", "scripts/smoke_test_installed_sdk.py"],
+  },
+  csharp: {
+    tests: ["test/Camunda.Orchestration.Sdk.Tests/RetryTests.cs", "test/Camunda.Orchestration.Sdk.IntegrationTests/Fixtures/Server.cs"],
+    product: ["src/Camunda.Orchestration.Sdk/Runtime/Retry.cs"],
+    ambiguous: ["Directory.Build.props", "scripts/integration-test.sh"],
+  },
+  go: {
+    tests: ["falcon_test.go", "internal/falcon/link_test.go", "internal/contract/testdata/traces/auth.json", "test/integration/testdata/greet.bpmn"],
+    product: ["internal/falcon/link.go", "internal/latest.go", "client/model_contest.go"],
+    ambiguous: ["go.mod", "examples/advanced/sdk-test-drive/main.go"],
+  },
+  rust: {
+    tests: ["tests/connection_reuse.rs", "tests/contract/traces/auth.json", "src/runtime/contract_replay_tests.rs", "src/runtime/tests.rs"],
+    product: ["src/runtime/falcon.rs", "client/src/models/contests.rs"],
+    ambiguous: ["Cargo.toml", "scripts/test_hooks.py"],
+  },
+  java: {
+    tests: ["sdk/src/test/java/io/camunda/orchestration/sdk/RetryTest.java", "sdk-grpc/src/test/resources/logging.properties", "src/test/java/ATest.java"],
+    product: ["sdk/src/main/java/io/camunda/orchestration/sdk/TestClock.java", "sdk/src/main/java/io/camunda/test/Foo.java"],
+    ambiguous: ["pom.xml", "scripts/api-compat-test.sh"],
+  },
+};
+
+const workflow = readFileSync(new URL("../.github/workflows/sdk-release-failure-analysis.yml", import.meta.url), "utf8");
+
+test("the layouts cover every language that can get a fix PR", () => {
+  const supported = /case "\$LANGUAGE" in ([a-z|]+)\) true/.exec(workflow)[1].split("|");
+  assert.deepEqual(Object.keys(LAYOUTS).sort(), supported.sort());
+});
+
+for (const [language, { tests, product, ambiguous }] of Object.entries(LAYOUTS)) {
+  test(`a fix is test-only when every changed path is a test file: ${language}`, () => {
+    for (const p of tests) assert.equal(isTestOnlyChange(language, [p]), true, p);
+    assert.equal(isTestOnlyChange(language, tests), true);
+    for (const p of [...product, ...ambiguous]) {
+      assert.equal(isTestOnlyChange(language, [p]), false, p);
+      assert.equal(isTestOnlyChange(language, [...tests, p]), false, `mixed with ${p}`);
+    }
+    assert.equal(isTestOnlyChange(language, product), false);
+  });
+
+  test(`pr-body puts the test-only notice at the top only for a test-only fix: ${language}`, () => {
+    const dir = mkdtempSync(join(tmpdir(), "rfa-"));
+    const script = fileURLToPath(new URL("../.github/scripts/release-failure-analysis.mjs", import.meta.url));
+    const analysis = join(dir, "analysis.md");
+    writeFileSync(analysis, "This fix changes product code.");
+    const body = (paths) => {
+      const changed = join(dir, "changed-paths");
+      writeFileSync(changed, paths.map((p) => `${p}\0`).join(""));
+      const out = join(dir, "body.md");
+      const res = spawnSync(process.execPath, [script, "pr-body", out], {
+        encoding: "utf8",
+        env: { ...process.env, ANALYSIS_FILE: analysis, CHANGED_PATHS_FILE: changed, LANGUAGE: language, RUN_URL: RUN, GITHUB_REF_NAME: "main" },
+      });
+      assert.equal(res.status, 0, res.stdout + res.stderr);
+      return readFileSync(out, "utf8");
+    };
+    const testOnly = body(tests);
+    assert.match(testOnly, /^> \[!WARNING\]\n> \*\*This fix changes only test files\.\*\* .*confirm that the product code is correct/);
+    assert.match(testOnly, /\n\nProposed by the release failure analysis/);
+    for (const paths of [product, [...tests, product[0]]]) assert.match(body(paths), /^Proposed by the release failure analysis/);
+  });
+}
+
+test("no paths or an unknown language is not a test-only fix", () => {
+  assert.equal(isTestOnlyChange("go", []), false);
+  for (const l of ["php", "", undefined, "constructor"]) assert.equal(isTestOnlyChange(l, ["tests/a_test.go"]), false);
+});
+
+test("publish decides the notice from the diff, including both sides of a rename", () => {
+  const publish = workflow.slice(workflow.indexOf("\n  publish:"));
+  assert.match(publish, /git diff --name-only --no-renames -z "\$BASE_SHA" "\$sha" > "\$\{RUNNER_TEMP\}\/changed-paths"/);
+  assert.match(publish, /CHANGED_PATHS_FILE="\$\{RUNNER_TEMP\}\/changed-paths"/);
+  assert.match(publish, /LANGUAGE: \$\{\{ needs\.analyse\.outputs\.language \}\}/);
+});
+
+test("the prompt requires ruling out a product defect before a test-only fix", () => {
+  const prompt = workflow.slice(workflow.indexOf("cat <<'PROMPT_BODY'"), workflow.indexOf("\n          PROMPT_FOOT\n")).replace(/\s+/g, " ");
+  for (const rule of [
+    "an intermittent failure: a test defect or a product defect",
+    "with evidence from the product code",
+    "could a real server, network or user trigger the same behaviour, and would the product's response be acceptable?",
+    "or you are not sure, do not commit a test-only fix",
+    "Changing a fixture, fake server, timeout or input so that it no longer triggers the behaviour that failed",
+    "Check that the test fails without the fix",
+    "*Product code:* why it is correct",
+    "At most 1500 characters",
+  ]) assert.ok(prompt.includes(rule), rule);
+  assert.doesNotMatch(prompt, /a flaky test\b/);
 });
 
 test("postMessage threads the reply and surfaces Slack errors", async () => {

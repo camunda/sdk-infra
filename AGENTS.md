@@ -351,7 +351,13 @@ with read-only access (it reads the run's logs with `actions: read`) and hands o
 analysis file and a bundle; `publish` checks the bundle builds on the failed commit and
 touches nothing under `.github/` (the App cannot push workflow changes), then opens the
 PR and posts to Slack. The analysis is escaped before it reaches Slack and fenced in the
-PR body, because the agent wrote it after reading untrusted logs.
+PR body, because the agent wrote it after reading untrusted logs. The prompt makes the
+agent rule out a product defect before it commits a test-only fix (camunda/sdk-infra#184).
+When every changed path is a test file, `publish` puts a notice at the top of the PR body
+asking the reviewer to confirm the product code is correct. It decides this from the
+bundle's diff and the per-language `TEST_PATHS` in `release-failure-analysis.mjs`, never
+from the agent's claim; a path that is not certainly a test means no notice, so update
+`TEST_PATHS` when an SDK's test layout changes.
 
 Untrusted text (issue bodies, comments, reviews, CI logs) reaches the prompt only between
 markers that carry a per-run nonce, framed as data the agent must not take instructions
